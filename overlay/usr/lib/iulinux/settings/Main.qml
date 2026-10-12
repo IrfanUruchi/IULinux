@@ -31,6 +31,87 @@ Kirigami.ApplicationWindow {
         ["About", "help-about"]
     ]
 
+    Connections {
+        target: systemBackend
+
+        function onGraphicsRestartPrompt(mode) {
+            graphicsRestartDialog.targetMode = mode
+            graphicsRestartDialog.open()
+        }
+    }
+
+    Controls.Dialog {
+        id: graphicsRestartDialog
+
+        property string targetMode: ""
+
+        parent: root.contentItem
+        modal: true
+        focus: true
+
+        title: "Restart required"
+
+        width: Math.min(
+            520,
+            root.width - Kirigami.Units.gridUnit * 4
+        )
+
+        x: Math.round((root.width - width) / 2)
+        y: Math.round((root.height - height) / 2)
+
+        closePolicy: Controls.Popup.CloseOnEscape
+
+        contentItem: ColumnLayout {
+            spacing: Kirigami.Units.largeSpacing
+
+            Controls.Label {
+                Layout.fillWidth: true
+
+                text:
+                    "The graphics mode change to "
+                    + graphicsRestartDialog.targetMode
+                    + " is queued and will be applied during restart."
+
+                wrapMode: Text.WordWrap
+            }
+
+            Controls.Label {
+                Layout.fillWidth: true
+
+                text:
+                    "Restart now, or continue working and restart later."
+
+                wrapMode: Text.WordWrap
+                opacity: 0.75
+            }
+        }
+
+        footer: RowLayout {
+            spacing: Kirigami.Units.smallSpacing
+
+            Item {
+                Layout.fillWidth: true
+            }
+
+            Controls.Button {
+                text: "Restart Later"
+
+                onClicked:
+                    graphicsRestartDialog.close()
+            }
+
+            Controls.Button {
+                text: "Restart Now"
+                highlighted: true
+
+                onClicked: {
+                    graphicsRestartDialog.close()
+                    systemBackend.rebootSystem()
+                }
+            }
+        }
+    }
+
     RowLayout {
         anchors.fill: parent
         spacing: 0

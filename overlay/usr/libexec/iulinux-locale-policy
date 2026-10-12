@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+LOCALE_FILE="/etc/default/locale"
+UPDATE_LOCALE="/usr/sbin/update-locale"
+
+# Calamares localecfg has already written the installed system's locale
+# policy before this helper runs.
+[[ -r "${LOCALE_FILE}" ]] || {
+    echo "[IULinux] Locale policy skipped: ${LOCALE_FILE} is unavailable." >&2
+    exit 0
+}
+
+# LANG represents the selected interface language. IULinux deliberately
+# keeps regional locale categories such as monetary/measurement/address
+# untouched, while making weekday/month text follow the interface language.
+lang="$(
+    sed -nE \
+        's/^[[:space:]]*LANG="?([^"]*)"?[[:space:]]*$/\1/p' \
+        "${LOCALE_FILE}" |
+        sed -n '1p'
+)"
+
+[[ -n "${lang}" ]] || {
+    echo "[IULinux] Locale policy skipped: LANG is not defined." >&2
+    exit 0
+}
+
+[[ -x "${UPDATE_LOCALE}" ]] || {
+    echo "[IULinux] Locale policy failed: update-locale is unavailable." >&2
+    exit 1
+}
+
+"${UPDATE_LOCALE}" "LC_TIME=${lang}"
+
+echo "[IULinux] Date/time language follows interface locale: ${lang}"

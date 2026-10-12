@@ -57,6 +57,15 @@ read_packages()
         "${file}"
 }
 
+read_dynamic_packages()
+{
+    local resolver="${PROFILE_PATH}/resolve-packages"
+
+    [[ -x "${resolver}" ]] || return 0
+
+    "${resolver}"
+}
+
 read_architectures()
 {
     local file="${PROFILE_PATH}/architectures.list"
@@ -213,6 +222,16 @@ show_plan()
     read_packages | sed 's/^/  /'
 
     echo
+    echo "Conditional package resolver:"
+
+    if [[ -x "${PROFILE_PATH}/resolve-packages" ]]; then
+        echo "  enabled"
+    else
+        echo "  none"
+    fi
+
+    echo
+
     echo "Required architectures:"
 
     if [[ -f "${PROFILE_PATH}/architectures.list" ]]; then
@@ -334,8 +353,45 @@ install_profile()
         dpkg --add-architecture "${arch}"
     done < "${tmp_state}/architectures-added"
 
+    : > "${tmp_state}/packages-dynamic"
+
+    if (( ${#packages[@]} || ${#architectures[@]} )) ||
+       [[ -x "${PROFILE_PATH}/resolve-packages" ]]; then
+        apt-get update
+    fi
+
+    dynamic_packages=()
+
+    if [[ -x "${PROFILE_PATH}/resolve-packages" ]]; then
+        mapfile -t dynamic_packages < <(read_dynamic_packages)
+
+        for pkg in "${dynamic_packages[@]}"; do
+            [[ -n "${pkg}" ]] || continue
+
+            [[ "${pkg}" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9._-]*)?$ ]] || {
+                echo "[FAIL] Invalid dynamic package specification: ${pkg}" >&2
+                exit 9
+            }
+        done
+
+        if (( ${#dynamic_packages[@]} )); then
+            printf '%s\n' "${dynamic_packages[@]}" |
+                LC_ALL=C sort -u \
+                > "${tmp_state}/packages-dynamic"
+
+            packages+=("${dynamic_packages[@]}")
+        fi
+    fi
+
+    mapfile -t packages < <(
+        printf '%s\n' "${packages[@]}" |
+            sed '/^[[:space:]]*$/d' |
+            LC_ALL=C sort -u
+    )
+
     printf '%s\n' "${packages[@]}" |
-        LC_ALL=C sort -u         > "${tmp_state}/packages-requested"
+        LC_ALL=C sort -u \
+        > "${tmp_state}/packages-requested"
 
     snapshot_packages \
         > "${tmp_state}/packages-before"
@@ -353,8 +409,6 @@ install_profile()
     LC_ALL=C comm -23         "${tmp_state}/packages-requested"         "${tmp_state}/packages-preexisting"         > "${tmp_state}/packages-owned-explicit"
 
     if (( ${#packages[@]} )); then
-        apt-get update
-
         apt-get install -y --no-install-recommends \
             "${packages[@]}"
     fi

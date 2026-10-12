@@ -32,6 +32,10 @@ required_packages=(
     ptyxis
     resources
     btop
+    cifs-utils
+    kde-spectacle
+    libkpipewirerecord6
+    pulseaudio-utils
     systemd-timesyncd
     plasma-nm
     plasma-pa
@@ -86,8 +90,71 @@ grep -qx 'org.gnome.Ptyxis.desktop:new-window' "${xdg_terminals}" ||
 [[ -x "${ROOTFS_DIR}/usr/bin/resources" ]] ||
     fail "Resources missing"
 
+[[ -x "${ROOTFS_DIR}/usr/bin/spectacle" ]] ||
+    fail "Spectacle missing"
+
+[[ -x "${ROOTFS_DIR}/usr/bin/pactl" ]] ||
+    fail "pactl missing"
+
+[[ -x "${ROOTFS_DIR}/usr/sbin/mount.cifs" ]] ||
+    fail "mount.cifs missing"
+
+session_default="${ROOTFS_DIR}/etc/xdg/ksmserverrc"
+
+[[ -f "${session_default}" ]] ||
+    fail "Plasma session default missing"
+
+grep -qx 'loginMode=emptySession' "${session_default}" ||
+    fail "Plasma does not default to an empty login session"
+
+gpu_manager_dropin="${ROOTFS_DIR}/usr/lib/systemd/system/gpu-manager.service.d/10-iulinux-integrated.conf"
+
+[[ -f "${gpu_manager_dropin}" ]] ||
+    fail "Integrated gpu-manager drop-in missing"
+
+grep -Fxq \
+    'ConditionPathExists=!/etc/iulinux/nvidia-autoload-blocked' \
+    "${gpu_manager_dropin}" ||
+    fail "Integrated gpu-manager condition missing"
+
 [[ -x "${ROOTFS_DIR}/usr/bin/iulinux-settings" ]] ||
     fail "IULinux Settings missing"
+
+settings_backend="${ROOTFS_DIR}/usr/lib/iulinux/settings/main.py"
+settings_qml="${ROOTFS_DIR}/usr/lib/iulinux/settings/Main.qml"
+
+[[ -f "${settings_backend}" ]] ||
+    fail "IULinux Settings backend missing"
+
+[[ -f "${settings_qml}" ]] ||
+    fail "IULinux Settings QML missing"
+
+grep -Fq 'graphicsRestartPrompt = Signal(str)' "${settings_backend}" ||
+    fail "graphics restart prompt signal missing"
+
+grep -Fq 'self.graphicsRestartPrompt.emit(mode)' "${settings_backend}" ||
+    fail "graphics restart prompt is not emitted after a successful request"
+
+grep -Fq 'def rebootSystem(self):' "${settings_backend}" ||
+    fail "normal reboot backend missing"
+
+grep -Fq '"/usr/bin/systemctl"' "${settings_backend}" ||
+    fail "graphics restart does not use systemd"
+
+grep -Fq '"reboot"' "${settings_backend}" ||
+    fail "graphics restart systemd action missing"
+
+grep -Fq 'onGraphicsRestartPrompt(mode)' "${settings_qml}" ||
+    fail "graphics restart prompt is not connected in QML"
+
+grep -Fq 'text: "Restart Later"' "${settings_qml}" ||
+    fail "Restart Later action missing"
+
+grep -Fq 'text: "Restart Now"' "${settings_qml}" ||
+    fail "Restart Now action missing"
+
+grep -Fq 'systemBackend.rebootSystem()' "${settings_qml}" ||
+    fail "Restart Now is not connected to the reboot backend"
 
 [[ -x "${ROOTFS_DIR}/usr/lib/iulinux/iulinux-performance-status" ]] ||
     fail "IULinux performance telemetry missing"

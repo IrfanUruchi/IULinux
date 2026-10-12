@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+# Steam only needs this policy on amd64 systems using i386 compatibility.
+[[ "$(dpkg --print-architecture)" == "amd64" ]] || exit 0
+
+# No NVIDIA kernel module metadata means there is no verified NVIDIA
+# userspace branch for IULinux to mirror into i386.
+command -v modinfo >/dev/null 2>&1 || exit 0
+
+version="$(
+    modinfo -F version nvidia 2>/dev/null || true
+)"
+
+version="${version%%$'\n'*}"
+
+[[ -n "${version}" ]] || exit 0
+
+branch="${version%%.*}"
+
+[[ "${branch}" =~ ^[0-9]+$ ]] || exit 0
+
+# Prefer the normal desktop runtime. If the installed system uses the
+# server branch instead, mirror that exact branch.
+for base in \
+    "libnvidia-gl-${branch}" \
+    "libnvidia-gl-${branch}-server"
+do
+    status="$(
+        dpkg-query \
+            -W \
+            -f='${db:Status-Abbrev}' \
+            "${base}:amd64" \
+            2>/dev/null || true
+    )"
+
+    [[ "${status}" == "ii " ]] || continue
+
+    candidate="$(
+        apt-cache policy "${base}:i386" 2>/dev/null |
+            awk '/Candidate:/ {print $2; exit}' ||
+            true
+    )"
+
+    if [[ -n "${candidate}" &&
+          "${candidate}" != "(none)" ]]; then
+        printf '%s\n' "${base}:i386"
+    fi
+
+    # An installed branch was found. Do not guess another branch if its
+    # matching i386 runtime is unavailable.
+    exit 0
+done
+
+exit 0

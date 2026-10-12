@@ -23,6 +23,7 @@ class SystemBackend(QObject):
     actionErrorChanged = Signal()
     powerProfilesChanged = Signal()
     graphicsChanged = Signal()
+    graphicsRestartPrompt = Signal(str)
 
     def __init__(self):
         super().__init__()
@@ -401,6 +402,13 @@ class SystemBackend(QObject):
             self._graphics_timer.setInterval(350)
             self.refreshGraphics()
 
+            if (
+                self._graphics_reboot_required
+                and self._graphics_transition_pending
+                and self._graphics_requested_mode == mode
+            ):
+                self.graphicsRestartPrompt.emit(mode)
+
             QTimer.singleShot(
                 4000,
                 self._restoreGraphicsPollInterval,
@@ -408,6 +416,35 @@ class SystemBackend(QObject):
 
         except subprocess.TimeoutExpired:
             self._set_error("Graphics mode authentication timed out")
+
+        except Exception as exc:
+            self._set_error(str(exc))
+
+    @Slot()
+    def rebootSystem(self):
+        try:
+            result = subprocess.run(
+                [
+                    "/usr/bin/systemctl",
+                    "reboot",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+
+            if result.returncode != 0:
+                message = result.stderr.strip() or result.stdout.strip()
+                self._set_error(
+                    message or "Unable to restart the system"
+                )
+                return
+
+            self._set_error("")
+
+        except subprocess.TimeoutExpired:
+            self._set_error("System restart request timed out")
 
         except Exception as exc:
             self._set_error(str(exc))

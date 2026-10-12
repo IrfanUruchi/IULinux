@@ -70,3 +70,10 @@ python3-gi
 switcheroo-control
 pkexec
 xdg-terminal-exec
+
+# Daily-driver desktop utilities
+# CIFS/SMB mounting, KDE screenshots/recording, and pactl for
+# PipeWire's PulseAudio compatibility layer.
+cifs-utils
+kde-spectacle
+pulseaudio-utils

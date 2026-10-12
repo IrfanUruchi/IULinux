@@ -123,4 +123,77 @@ grep -q 'shellprocess@kernel_copy' "${SETTINGS}" ||
 grep -qF '/usr/libexec/iulinux-install-kernel'     "${ROOTFS_DIR}/etc/calamares/modules/shellprocess_kernel_copy.conf" ||
     fail "Kernel-copy job does not use IULinux helper"
 
+
+
+LOCALE_POLICY="${ROOTFS_DIR}/usr/libexec/iulinux-locale-policy"
+LOCALE_POLICY_MODULE="${ROOTFS_DIR}/etc/calamares/modules/shellprocess_locale_policy.conf"
+
+[[ -x "${LOCALE_POLICY}" ]] ||
+    fail "IULinux locale policy helper missing"
+
+bash -n "${LOCALE_POLICY}" ||
+    fail "IULinux locale policy helper syntax"
+
+[[ -s "${LOCALE_POLICY_MODULE}" ]] ||
+    fail "IULinux locale policy Calamares module missing"
+
+grep -qF 'dontChroot: false' "${LOCALE_POLICY_MODULE}" ||
+    fail "locale policy must execute inside installed target"
+
+grep -qF '/usr/libexec/iulinux-locale-policy' "${LOCALE_POLICY_MODULE}" ||
+    fail "locale policy module does not invoke IULinux helper"
+
+grep -qF 'id: locale_policy' "${SETTINGS}" ||
+    fail "locale policy shellprocess instance missing"
+
+grep -qF 'shellprocess@locale_policy' "${SETTINGS}" ||
+    fail "locale policy missing from Calamares execution sequence"
+
+exec_block="$(
+    sed -n \
+        '/^[[:space:]]*- exec:/,/^[[:space:]]*- show:/p' \
+        "${SETTINGS}"
+)"
+
+localecfg_line="$(
+    grep -nE '^[[:space:]]*- localecfg[[:space:]]*$' \
+        <<<"${exec_block}" |
+        cut -d: -f1
+)"
+
+locale_policy_line="$(
+    grep -nE \
+        '^[[:space:]]*- shellprocess@locale_policy[[:space:]]*$' \
+        <<<"${exec_block}" |
+        cut -d: -f1
+)"
+
+users_line="$(
+    grep -nE '^[[:space:]]*- users[[:space:]]*$' \
+        <<<"${exec_block}" |
+        cut -d: -f1
+)"
+
+[[ -n "${localecfg_line}" &&
+   -n "${locale_policy_line}" &&
+   -n "${users_line}" &&
+   "${localecfg_line}" -lt "${locale_policy_line}" &&
+   "${locale_policy_line}" -lt "${users_line}" ]] ||
+    fail "locale policy execution ordering invalid"
+
+grep -qF '"LC_TIME=${lang}"' "${LOCALE_POLICY}" ||
+    fail "locale policy does not derive LC_TIME from LANG"
+
+! grep -Eq \
+    'LC_TIME=(en_US|mk_MK|de_DE|sq_[A-Z]{2})' \
+    "${LOCALE_POLICY}" ||
+    fail "locale policy hardcodes a regional language"
+
+grep -qF \
+    'rm -f /usr/libexec/iulinux-locale-policy' \
+    "${CLEANUP}" ||
+    fail "installer-only locale helper is not cleaned from target"
+
+echo "[PASS] IULinux interface-language date/time locale policy"
+
 echo "[PASS] IULinux Calamares configuration"

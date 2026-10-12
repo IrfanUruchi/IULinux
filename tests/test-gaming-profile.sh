@@ -20,6 +20,18 @@ fail()
 [[ -f "${PROFILE_ROOT}/architectures.list" ]] ||
     fail "architecture manifest missing"
 
+[[ -x "${PROFILE_ROOT}/resolve-packages" ]] ||
+    fail "dynamic Gaming package resolver missing"
+
+bash -n "${PROFILE_ROOT}/resolve-packages" ||
+    fail "dynamic Gaming package resolver syntax"
+
+grep -Fq 'modinfo -F version nvidia' "${PROFILE_ROOT}/resolve-packages" ||
+    fail "Gaming NVIDIA runtime resolver does not detect the installed driver branch"
+
+! grep -Eq 'libnvidia-gl-595([^0-9]|$)' "${PROFILE_ROOT}/resolve-packages" ||
+    fail "Gaming NVIDIA runtime resolver hardcodes branch 595"
+
 grep -qx 'i386' "${PROFILE_ROOT}/architectures.list" ||
     fail "i386 architecture requirement missing"
 
@@ -44,6 +56,12 @@ do
     grep -q "${pkg}" <<<"${plan_output}" ||
         fail "missing package in plan: ${pkg}"
 done
+
+grep -q 'Conditional package resolver:' <<<"${plan_output}" ||
+    fail "conditional package resolver missing from plan"
+
+grep -q '  enabled' <<<"${plan_output}" ||
+    fail "Gaming conditional package resolver not enabled in plan"
 
 grep -q 'Required architectures:' <<<"${plan_output}" ||
     fail "architecture section missing from plan"

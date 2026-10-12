@@ -103,6 +103,14 @@ grep -q 'packages-added' \
     "${ROOTFS}/usr/bin/iulinux-profile" ||
     fail "added-package provenance missing"
 
+grep -q 'packages-dynamic' \
+    "${ROOTFS}/usr/bin/iulinux-profile" ||
+    fail "dynamic-package provenance missing"
+
+grep -q 'read_dynamic_packages' \
+    "${ROOTFS}/usr/bin/iulinux-profile" ||
+    fail "dynamic-package resolver support missing"
+
 grep -q 'packages-preexisting' \
     "${ROOTFS}/usr/bin/iulinux-profile" ||
     fail "pre-existing package provenance missing"

@@ -1,0 +1,770 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+PROFILE_DIR="/usr/share/iulinux/profiles"
+STATE_DIR="/var/lib/iulinux/profiles"
+
+fail()
+{
+    echo "[FAIL] $*" >&2
+    exit 1
+}
+
+id="${1:-}"
+
+[[ "${EUID}" -eq 0 ]] ||
+    fail "Profile removal requires root."
+
+[[ "${id}" =~ ^[a-z0-9][a-z0-9._-]*$ ]] ||
+    fail "Invalid profile ID."
+
+profile="${PROFILE_DIR}/${id}"
+state="${STATE_DIR}/${id}"
+
+[[ -f "${profile}/profile.conf" ]] ||
+    fail "Unknown profile: ${id}"
+
+[[ -f "${state}/installed" ]] ||
+    fail "Profile is not installed: ${id}"
+
+# Load profile metadata.
+# shellcheck disable=SC1090
+source "${profile}/profile.conf"
+
+owned="${state}/packages-owned-explicit"
+added="${state}/packages-added"
+
+[[ -f "${owned}" ]] ||
+    fail "Explicit package provenance missing."
+
+[[ -f "${added}" ]] ||
+    fail "Added-package provenance missing."
+
+package_id()
+{
+    local pkg="$1"
+
+    if [[ "${pkg}" == *:* ]]; then
+        printf '%s\n' "${pkg}"
+    else
+        printf '%s:%s\n' "${pkg}" "$(dpkg --print-architecture)"
+    fi
+}
+
+snapshot_packages()
+{
+    LC_ALL=C dpkg-query -W \
+        -f='${binary:Package} ${db:Status-Abbrev}\n' \
+        2>/dev/null |
+        awk '$2 == "ii" {print $1}' |
+        LC_ALL=C sort -u
+}
+
+mapfile -t owned_packages < "${owned}"
+installed_owned=()
+
+for pkg in "${owned_packages[@]}"; do
+    [[ -n "${pkg}" ]] || continue
+
+    status="$(
+        dpkg-query -W -f='${db:Status-Abbrev}' "${pkg}" \
+            2>/dev/null || true
+    )"
+
+    if [[ "${status}" == "ii " ]]; then
+        installed_owned+=("${pkg}")
+    fi
+done
+
+echo "============================================"
+echo " IULinux profile removal plan: ${PROFILE_NAME}"
+echo "============================================"
+echo
+echo "Explicit packages owned:     ${#owned_packages[@]}"
+echo "Currently installed owned:   ${#installed_owned[@]}"
+
+if (( ${#installed_owned[@]} )); then
+    simulation="$(
+        LC_ALL=C apt-get -s remove --no-auto-remove \
+            "${installed_owned[@]}"
+    )"
+
+    while IFS= read -r planned; do
+        [[ -n "${planned}" ]] || continue
+
+        planned_base="$(package_id "${planned}")"
+        allowed=0
+
+        for owned_pkg in "${owned_packages[@]}"; do
+            if [[ "${planned_base}" == "$(package_id "${owned_pkg}")" ]]; then
+                allowed=1
+                break
+            fi
+        done
+
+        if (( allowed == 0 )); then
+            while IFS= read -r added_pkg; do
+                [[ -n "${added_pkg}" ]] || continue
+
+                if [[ "${planned_base}" == "$(package_id "${added_pkg}")" ]]; then
+                    allowed=1
+                    break
+                fi
+            done < "${added}"
+        fi
+
+        (( allowed == 1 )) ||
+            fail "APT would remove package not introduced by profile: ${planned}"
+    done < <(
+        awk '/^Remv / {print $2}' <<<"${simulation}"
+    )
+fi
+
+echo "[PASS] Explicit package removal safety simulation"
+
+hash_path()
+{
+    local path="$1"
+
+    if [[ -L "${path}" ]]; then
+        printf 'symlink:%s' "$(readlink -- "${path}")" |
+            sha256sum |
+            awk '{print $1}'
+    elif [[ -f "${path}" ]]; then
+        sha256sum "${path}" |
+            awk '{print $1}'
+    else
+        return 1
+    fi
+}
+
+hashes="${state}/overlay-sha256"
+
+[[ -f "${hashes}" ]] ||
+    fail "Overlay checksum provenance missing."
+
+unchanged_files=0
+modified_files=0
+missing_files=0
+
+while IFS=$'\t' read -r expected rel; do
+    [[ -n "${rel}" ]] || continue
+
+    [[ "${rel}" != /* ]] ||
+        fail "Unsafe absolute overlay path: ${rel}"
+
+    target="/${rel}"
+
+    if [[ ! -e "${target}" && ! -L "${target}" ]]; then
+        missing_files=$((missing_files + 1))
+        continue
+    fi
+
+    current="$(hash_path "${target}")" ||
+        fail "Unable to hash profile file: ${target}"
+
+    if [[ "${current}" == "${expected}" ]]; then
+        unchanged_files=$((unchanged_files + 1))
+    else
+        echo "[WARN] Modified profile file would be preserved: ${target}"
+        modified_files=$((modified_files + 1))
+    fi
+done < "${hashes}"
+
+echo
+echo "Overlay files unchanged:     ${unchanged_files}"
+echo "Overlay files modified:      ${modified_files}"
+echo "Overlay files already absent:${missing_files}"
+echo "[PASS] Overlay removal safety simulation"
+
+# Record the installed-package baseline at removal start. APT may install
+# replacement packages while removing profile-owned packages, so those must
+# gain their own removal-time provenance.
+removal_before="${state}/packages-removal-before"
+removal_added="${state}/packages-removal-added"
+
+snapshot_packages > "${removal_before}"
+: > "${removal_added}"
+
+record_removal_added_packages()
+{
+    local current newly merged
+
+    current="$(mktemp)"
+    newly="$(mktemp)"
+    merged="$(mktemp)"
+
+    snapshot_packages > "${current}"
+
+    LC_ALL=C comm -13 \
+        "${removal_before}" \
+        "${current}" \
+        > "${newly}"
+
+    cat "${removal_added}" "${newly}" |
+        LC_ALL=C sort -u > "${merged}"
+
+    mv "${merged}" "${removal_added}"
+    rm -f "${current}" "${newly}"
+}
+
+# Apply profile-specific shutdown policy before package removal.
+if [[ -x "${profile}/pre-remove" ]]; then
+    echo
+    echo "[IULinux] Applying profile removal policy..."
+    "${profile}/pre-remove"
+fi
+
+# Remove only explicit packages that this profile owns.
+# Dependencies are deliberately left alone for now.
+if (( ${#installed_owned[@]} )); then
+    echo
+    echo "[IULinux] Removing profile-owned explicit packages..."
+
+    LC_ALL=C apt-get remove -y --no-auto-remove \
+        "${installed_owned[@]}"
+else
+    echo "[INFO] No profile-owned explicit packages remain installed."
+fi
+
+record_removal_added_packages
+
+echo "[PASS] Explicit profile packages removed safely"
+# Remove only unused dependencies introduced by this profile.
+simulation="$(LC_ALL=C apt-get -s autoremove)"
+
+mapfile -t autoremove_candidates < <(
+    awk '/^Remv / {print $2}' <<<"${simulation}"
+)
+
+safe_candidates=()
+
+for planned in "${autoremove_candidates[@]}"; do
+    planned_base="$(package_id "${planned}")"
+
+    while IFS= read -r added_pkg; do
+        [[ -n "${added_pkg}" ]] || continue
+
+        if [[ "${planned_base}" == "$(package_id "${added_pkg}")" ]]; then
+            safe_candidates+=("${planned}")
+            break
+        fi
+    done < "${added}"
+done
+
+if (( ${#safe_candidates[@]} )); then
+    echo "[PASS] Profile-owned unused dependencies identified: ${#safe_candidates[@]}"
+
+    cleanup_sim="$(
+        LC_ALL=C apt-get -s remove --no-auto-remove \
+            "${safe_candidates[@]}"
+    )"
+
+    while IFS= read -r planned; do
+        [[ -n "${planned}" ]] || continue
+        planned_base="$(package_id "${planned}")"
+        allowed=0
+
+        while IFS= read -r added_pkg; do
+            [[ -n "${added_pkg}" ]] || continue
+
+            if [[ "${planned_base}" == "$(package_id "${added_pkg}")" ]]; then
+                allowed=1
+                break
+            fi
+        done < "${added}"
+
+        (( allowed == 1 )) ||
+            fail "Dependency cleanup would remove package not introduced by profile: ${planned}"
+    done < <(
+        awk '/^Remv / {print $2}' <<<"${cleanup_sim}"
+    )
+
+    echo "[PASS] Dependency cleanup safety gate"
+
+    LC_ALL=C apt-get remove -y --no-auto-remove \
+        "${safe_candidates[@]}"
+else
+    echo "[INFO] No unused profile-added dependencies require cleanup."
+fi
+
+record_removal_added_packages
+
+# Remove profile overlay files only if they are byte-for-byte unchanged.
+removed_overlay=0
+preserved_overlay=0
+
+echo
+echo "[IULinux] Removing unchanged profile files..."
+
+while IFS=$'\t' read -r expected rel; do
+    [[ -n "${rel}" ]] || continue
+
+    [[ "${rel}" != /* &&
+       "${rel}" != ".." &&
+       "${rel}" != ../* &&
+       "${rel}" != */../* ]] ||
+        fail "Unsafe overlay path: ${rel}"
+
+    target="/${rel}"
+
+    if [[ ! -e "${target}" && ! -L "${target}" ]]; then
+        echo "[INFO] Already absent: ${target}"
+        continue
+    fi
+
+    current="$(hash_path "${target}")" || {
+        echo "[WARN] Unable to hash; preserving: ${target}"
+        preserved_overlay=$((preserved_overlay + 1))
+        continue
+    }
+
+    if [[ "${current}" == "${expected}" ]]; then
+        rm -f -- "${target}"
+        echo "[PASS] Removed unchanged profile file: ${target}"
+        removed_overlay=$((removed_overlay + 1))
+    else
+        echo "[WARN] Modified profile file preserved: ${target}"
+        preserved_overlay=$((preserved_overlay + 1))
+    fi
+done < "${hashes}"
+
+echo
+echo "Overlay files removed:    ${removed_overlay}"
+echo "Modified files preserved: ${preserved_overlay}"
+echo "[PASS] Profile overlay cleanup completed safely"
+
+# Remove foreign architectures introduced by this profile only when safe.
+architectures_added="${state}/architectures-added"
+
+if [[ -f "${architectures_added}" ]]; then
+    while IFS= read -r arch; do
+        [[ -n "${arch}" ]] || continue
+
+        native_arch="$(dpkg --print-architecture)"
+
+        # Native architecture must never be removed.
+        if [[ "${arch}" == "${native_arch}" ]]; then
+            echo "[WARN] Refusing to remove native architecture: ${arch}"
+            continue
+        fi
+
+        # Preserve the architecture if another installed profile requests it.
+        required_elsewhere=0
+
+        for other_state in "${STATE_DIR}"/*; do
+            [[ -d "${other_state}" ]] || continue
+            [[ "${other_state}" != "${state}" ]] || continue
+            [[ -f "${other_state}/installed" ]] || continue
+            [[ -f "${other_state}/architectures-requested" ]] || continue
+
+            if grep -qxF "${arch}" "${other_state}/architectures-requested"; then
+                required_elsewhere=1
+                break
+            fi
+        done
+
+        if (( required_elsewhere == 1 )); then
+            echo "[INFO] Architecture preserved; required by another profile: ${arch}"
+            continue
+        fi
+
+        # Identify installed packages using this foreign architecture.
+        mapfile -t arch_installed < <(
+            dpkg-query -W \
+                -f='${binary:Package}\t${Architecture}\t${db:Status-Abbrev}\n' \
+                2>/dev/null |
+            awk -F '\t' -v arch="${arch}" \
+                '$2 == arch && $3 ~ /^ii/ {print $1}' |
+            sort -u
+        )
+
+        if (( ${#arch_installed[@]} )); then
+            # Every remaining foreign-architecture package must have been
+            # introduced by this profile. Otherwise preserve the architecture.
+            unowned=0
+
+            for installed_pkg in "${arch_installed[@]}"; do
+                owned=0
+                installed_id="$(package_id "${installed_pkg}")"
+
+                while IFS= read -r added_pkg; do
+                    [[ -n "${added_pkg}" ]] || continue
+
+                    if [[ "${installed_id}" == "$(package_id "${added_pkg}")" ]]; then
+                        owned=1
+                        break
+                    fi
+                done < "${added}"
+
+                if (( owned == 0 )); then
+                    echo "[INFO] Architecture preserved; package not owned by profile: ${installed_pkg}"
+                    unowned=1
+                fi
+            done
+
+            if (( unowned == 1 )); then
+                continue
+            fi
+
+            # Ask APT exactly what removing the profile-owned foreign packages
+            # would do before allowing any protected/essential removal.
+            teardown_sim="$(
+                LC_ALL=C apt-get -s remove --no-auto-remove \
+                    "${arch_installed[@]}"
+            )"
+
+            mapfile -t teardown_planned < <(
+                awk '/^Remv / {print $2}' <<<"${teardown_sim}"
+            )
+
+            (( ${#teardown_planned[@]} )) ||
+                fail "Foreign-architecture teardown produced no removal plan: ${arch}"
+
+            for planned in "${teardown_planned[@]}"; do
+                planned_id="$(package_id "${planned}")"
+
+                [[ "${planned_id}" == *":${arch}" ]] ||
+                    fail "Foreign-architecture teardown would remove another architecture: ${planned}"
+
+                allowed=0
+
+                while IFS= read -r added_pkg; do
+                    [[ -n "${added_pkg}" ]] || continue
+
+                    if [[ "${planned_id}" == "$(package_id "${added_pkg}")" ]]; then
+                        allowed=1
+                        break
+                    fi
+                done < "${added}"
+
+                (( allowed == 1 )) ||
+                    fail "Foreign-architecture teardown would remove package not introduced by profile: ${planned}"
+            done
+
+            echo "[PASS] Foreign-architecture teardown safety gate: ${arch}"
+
+            # Some foreign-architecture instances are marked Essential by dpkg.
+            # This override is permitted only after the strict provenance and
+            # architecture safety checks above have passed.
+            LC_ALL=C apt-get remove -y --no-auto-remove \
+                --allow-remove-essential \
+                "${arch_installed[@]}"
+
+            # Removal must leave no installed packages on the architecture.
+            if dpkg-query -W \
+                -f='${Architecture}\t${db:Status-Abbrev}\n' \
+                2>/dev/null |
+                awk -F '\t' -v arch="${arch}" \
+                    '$1 == arch && $2 ~ /^ii/ {found=1} END {exit !found}'
+            then
+                fail "Foreign architecture still has installed packages after teardown: ${arch}"
+            fi
+
+            echo "[PASS] Removed profile-owned foreign-architecture packages: ${arch}"
+        fi
+
+        if dpkg --print-foreign-architectures | grep -qxF "${arch}"; then
+            dpkg --remove-architecture "${arch}"
+            echo "[PASS] Removed unused profile-added architecture: ${arch}"
+        fi
+    done < "${architectures_added}"
+fi
+
+record_removal_added_packages
+
+# Remove any remaining native/all-architecture packages introduced by
+# this profile when APT proves the teardown cannot touch outside provenance.
+native_arch="$(dpkg --print-architecture)"
+residual_candidates=()
+
+while IFS= read -r added_pkg; do
+    [[ -n "${added_pkg}" ]] || continue
+
+    dpkg-query -s "${added_pkg}" 2>/dev/null |
+        grep -q '^Status: install ok installed$' || continue
+
+    pkg_arch="$(
+        dpkg-query -W -f='${Architecture}' "${added_pkg}" 2>/dev/null
+    )"
+
+    [[ "${pkg_arch}" == "${native_arch}" || "${pkg_arch}" == "all" ]] ||
+        continue
+
+    residual_candidates+=("${added_pkg}")
+done < "${added}"
+
+if (( ${#residual_candidates[@]} )); then
+    residual_sim="$(
+        LC_ALL=C apt-get -s remove --no-auto-remove \
+            "${residual_candidates[@]}"
+    )"
+
+    mapfile -t residual_planned < <(
+        awk '/^Remv / {print $2}' <<<"${residual_sim}"
+    )
+
+    (( ${#residual_planned[@]} )) ||
+        fail "Residual profile cleanup produced no removal plan"
+
+    for planned in "${residual_planned[@]}"; do
+        planned_id="$(package_id "${planned}")"
+        allowed=0
+
+        while IFS= read -r added_pkg; do
+            [[ -n "${added_pkg}" ]] || continue
+
+            if [[ "${planned_id}" == "$(package_id "${added_pkg}")" ]]; then
+                allowed=1
+                break
+            fi
+        done < "${added}"
+
+        (( allowed == 1 )) ||
+            fail "Residual cleanup would remove package not introduced by profile: ${planned}"
+    done
+
+    echo "[PASS] Residual profile package cleanup safety gate"
+
+    LC_ALL=C apt-get remove -y --no-auto-remove \
+        "${residual_candidates[@]}"
+
+    for pkg in "${residual_candidates[@]}"; do
+        if dpkg-query -s "${pkg}" 2>/dev/null |
+            grep -q '^Status: install ok installed$'
+        then
+            fail "Residual profile package remains installed: ${pkg}"
+        fi
+    done
+
+    echo "[PASS] Removed residual profile-added packages: ${#residual_candidates[@]}"
+else
+    echo "[INFO] No residual profile-added packages require cleanup."
+fi
+
+record_removal_added_packages
+
+# APT can install replacement packages while removing profile-owned packages.
+# Remove only packages that were absent at removal start and were observed
+# during teardown. Repeat so replacement-of-replacement transactions are
+# handled without escaping provenance.
+cleanup_removal_added_packages()
+{
+    local pass=0
+    local simulation planned planned_id allowed pkg status
+    local -a candidates planned_packages
+
+    while :; do
+        record_removal_added_packages
+        candidates=()
+
+        while IFS= read -r pkg; do
+            [[ -n "${pkg}" ]] || continue
+
+            status="$(
+                dpkg-query -W -f='${db:Status-Abbrev}' \
+                    "${pkg}" 2>/dev/null || true
+            )"
+
+            [[ "${status}" == ii* ]] || continue
+            candidates+=("${pkg}")
+        done < "${removal_added}"
+
+        (( ${#candidates[@]} )) || break
+
+        pass=$((pass + 1))
+        (( pass <= 16 )) ||
+            fail "Removal-introduced package cleanup exceeded safety limit"
+
+        simulation="$(
+            LC_ALL=C apt-get -s remove --no-auto-remove \
+                "${candidates[@]}"
+        )"
+
+        mapfile -t planned_packages < <(
+            awk '/^Remv / {print $2}' <<<"${simulation}"
+        )
+
+        (( ${#planned_packages[@]} )) ||
+            fail "Removal-introduced package cleanup produced no removal plan"
+
+        for planned in "${planned_packages[@]}"; do
+            planned_id="$(package_id "${planned}")"
+            allowed=0
+
+            while IFS= read -r pkg; do
+                [[ -n "${pkg}" ]] || continue
+
+                if [[ "${planned_id}" == "$(package_id "${pkg}")" ]]; then
+                    allowed=1
+                    break
+                fi
+            done < "${removal_added}"
+
+            (( allowed == 1 )) ||
+                fail "Removal-added cleanup would remove package not introduced during removal: ${planned}"
+        done
+
+        echo "[PASS] Removal-added package cleanup safety gate"
+
+        LC_ALL=C apt-get remove -y --no-auto-remove \
+            "${candidates[@]}"
+
+        record_removal_added_packages
+
+        for pkg in "${candidates[@]}"; do
+            status="$(
+                dpkg-query -W -f='${db:Status-Abbrev}' \
+                    "${pkg}" 2>/dev/null || true
+            )"
+
+            [[ "${status}" != ii* ]] ||
+                fail "Removal-added package remains installed: ${pkg}"
+        done
+    done
+
+    echo "[PASS] Removal-introduced package cleanup completed"
+}
+
+cleanup_removal_added_packages
+
+# Purge residual dpkg config records introduced by this profile only when
+# all remaining conffiles are absent or byte-for-byte unchanged.
+rc_purged="${state}/rc-purged"
+rc_preserved="${state}/rc-preserved"
+
+: > "${rc_purged}"
+: > "${rc_preserved}"
+
+while IFS= read -r added_pkg; do
+    [[ -n "${added_pkg}" ]] || continue
+
+    status="$(
+        dpkg-query -W -f='${db:Status-Abbrev}' \
+            "${added_pkg}" 2>/dev/null || true
+    )"
+
+    [[ "${status}" == rc* ]] || continue
+
+    safe_to_purge=1
+    shared_paths=()
+    shared_hashes=()
+
+    while read -r path expected _rest; do
+        [[ -n "${path}" ]] || continue
+
+        # Unknown/non-MD5 conffile metadata is preserved conservatively.
+        if [[ ! "${expected}" =~ ^[0-9a-fA-F]{32}$ ]]; then
+            echo "[WARN] Residual config preserved; unrecognized conffile metadata: ${added_pkg} ${path}"
+            safe_to_purge=0
+            break
+        fi
+
+        # Already-absent conffiles are safe.
+        if [[ ! -e "${path}" ]]; then
+            continue
+        fi
+
+        current="$(md5sum "${path}" | awk '{print $1}')"
+
+        if [[ "${current}" != "${expected}" ]]; then
+            echo "[WARN] Residual config preserved; modified conffile: ${added_pkg} ${path}"
+            safe_to_purge=0
+            break
+        fi
+
+        # If an installed package also owns this path, require its expected
+        # conffile hash to match and verify the file survives the purge.
+        owners="$(
+            dpkg-query -S "${path}" 2>/dev/null |
+                sed -n 's/: .*//p' |
+                tr ',' '\n' |
+                sed 's/^[[:space:]]*//;s/[[:space:]]*$//' |
+                sort -u
+        )"
+
+        while IFS= read -r owner; do
+            [[ -n "${owner}" ]] || continue
+            [[ "${owner}" != "${added_pkg}" ]] || continue
+
+            owner_status="$(
+                dpkg-query -W -f='${db:Status-Abbrev}' \
+                    "${owner}" 2>/dev/null || true
+            )"
+
+            [[ "${owner_status}" == ii* ]] || continue
+
+            owner_expected="$(
+                dpkg-query -W -f='${Conffiles}\n' "${owner}" 2>/dev/null |
+                    awk -v p="${path}" '$1 == p {print $2; exit}'
+            )"
+
+            if [[ ! "${owner_expected}" =~ ^[0-9a-fA-F]{32}$ ||
+                  "${owner_expected}" != "${current}" ]]; then
+                echo "[WARN] Residual config preserved; shared conffile ownership mismatch: ${path}"
+                safe_to_purge=0
+                break 2
+            fi
+
+            shared_paths+=("${path}")
+            shared_hashes+=("${current}")
+        done <<< "${owners}"
+    done < <(
+        dpkg-query -W -f='${Conffiles}\n' \
+            "${added_pkg}" 2>/dev/null || true
+    )
+
+    if (( safe_to_purge == 0 )); then
+        printf '%s\n' "${added_pkg}" >> "${rc_preserved}"
+        continue
+    fi
+
+    echo "[PASS] Residual config purge safety gate: ${added_pkg}"
+
+    dpkg --purge "${added_pkg}"
+
+    for i in "${!shared_paths[@]}"; do
+        path="${shared_paths[$i]}"
+        expected="${shared_hashes[$i]}"
+
+        [[ -e "${path}" ]] ||
+            fail "Shared conffile disappeared after residual purge: ${path}"
+
+        current="$(md5sum "${path}" | awk '{print $1}')"
+
+        [[ "${current}" == "${expected}" ]] ||
+            fail "Shared conffile changed after residual purge: ${path}"
+    done
+
+    printf '%s\n' "${added_pkg}" >> "${rc_purged}"
+done < <(
+    cat "${added}" "${removal_added}" |
+        LC_ALL=C sort -u
+)
+
+echo "[PASS] Residual dpkg config cleanup completed"
+
+# Archive provenance instead of deleting profile history.
+timestamp="$(date -u +%Y%m%dT%H%M%SZ)"
+history="${STATE_DIR}/history"
+archive="${history}/${id}-${timestamp}"
+
+install -d -m 0755 "${history}"
+
+echo "REMOVED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    >> "${state}/metadata"
+
+rm -f "${state}/installed"
+mv "${state}" "${archive}"
+
+chmod 0755 "${archive}"
+find "${archive}" -maxdepth 1 -type f -exec chmod 0644 {} +
+
+echo
+echo "Provenance archived:"
+echo "  ${archive}"
+
+echo
+echo "============================================"
+echo " Profile removed: ${PROFILE_NAME}"
+echo "============================================"
