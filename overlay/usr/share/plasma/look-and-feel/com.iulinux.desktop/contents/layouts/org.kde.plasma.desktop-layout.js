@@ -47,7 +47,7 @@ panel.location = "bottom";
 panel.height = panelHeight;
 panel.alignment = "center";
 panel.lengthMode = "fill";
-panel.hiding = "autohide";
+panel.hiding = "dodgewindows";
 
 const panelView = new ConfigFile(
     plasmaViews,
@@ -141,6 +141,7 @@ tasks.writeConfig(
     "launchers",
     [
         "applications:brave-browser.desktop",
+        "applications:com.iulinux.AppStore.desktop",
         "applications:org.kde.dolphin.desktop",
         "applications:org.gnome.Ptyxis.desktop",
         "applications:com.iulinux.Settings.desktop"

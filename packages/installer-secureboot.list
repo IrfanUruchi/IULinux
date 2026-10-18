@@ -1,0 +1,13 @@
+# IULinux Secure Boot — amd64
+# Signed UEFI bootloader requirements.
+#
+# These packages must be installed in the
+# target system using an isolated, verified
+# packaging process.
+#
+# Do not execute host GRUB installation.
+# Do not modify host EFI/NVRAM variables.
+
+shim-signed
+grub-efi-amd64-signed
+grub-efi-amd64

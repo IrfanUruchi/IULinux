@@ -1,0 +1,532 @@
+#!/usr/bin/python3
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+DRM_ROOT = Path(
+    os.environ.get(
+        "IULINUX_DRM_ROOT",
+        "/sys/class/drm",
+    )
+)
+
+KSCREEN_DOCTOR = os.environ.get(
+    "IULINUX_KSCREEN_DOCTOR",
+    "/usr/bin/kscreen-doctor",
+)
+
+
+def read_text(path):
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return ""
+
+
+def normalize_refresh(value):
+    try:
+        refresh = float(value)
+    except Exception:
+        return None
+
+    if refresh <= 0:
+        return None
+
+    # KScreen JSON commonly reports refresh in mHz.
+    if refresh > 1000:
+        refresh /= 1000.0
+
+    return round(
+        refresh,
+        3,
+    )
+
+
+def find_output_list(value):
+    if isinstance(
+        value,
+        dict,
+    ):
+        outputs = value.get(
+            "outputs"
+        )
+
+        if isinstance(
+            outputs,
+            list,
+        ):
+            return outputs
+
+        for child in value.values():
+            found = find_output_list(
+                child
+            )
+
+            if found is not None:
+                return found
+
+    elif isinstance(
+        value,
+        list,
+    ):
+        for child in value:
+            found = find_output_list(
+                child
+            )
+
+            if found is not None:
+                return found
+
+    return None
+
+
+def mode_object(output):
+    for key in (
+        "mode",
+        "currentMode",
+        "current_mode",
+    ):
+        value = output.get(
+            key
+        )
+
+        if isinstance(
+            value,
+            dict,
+        ):
+            return value
+
+    return {}
+
+
+def parse_kscreen_output(output):
+    if not isinstance(
+        output,
+        dict,
+    ):
+        return None
+
+    connector = ""
+
+    for key in (
+        "connectorName",
+        "name",
+        "connector",
+        "outputName",
+    ):
+        value = output.get(
+            key
+        )
+
+        if value:
+            connector = str(
+                value
+            )
+            break
+
+    if not connector:
+        return None
+
+    mode = mode_object(
+        output
+    )
+
+    def number(*values):
+        for value in values:
+            try:
+                result = float(
+                    value
+                )
+            except Exception:
+                continue
+
+            return result
+
+        return None
+
+    width = number(
+        mode.get(
+            "width"
+        ),
+        output.get(
+            "width"
+        ),
+    )
+
+    height = number(
+        mode.get(
+            "height"
+        ),
+        output.get(
+            "height"
+        ),
+    )
+
+    refresh = normalize_refresh(
+        mode.get(
+            "refreshRate",
+            output.get(
+                "refreshRate"
+            ),
+        )
+    )
+
+    scale = number(
+        output.get(
+            "scale"
+        )
+    )
+
+    priority = output.get(
+        "priority"
+    )
+
+    connected = output.get(
+        "connected",
+        True,
+    )
+
+    enabled = output.get(
+        "enabled",
+        True,
+    )
+
+    modes = output.get(
+        "modes"
+    )
+
+    if isinstance(
+        modes,
+        dict,
+    ):
+        mode_count = len(
+            modes
+        )
+    elif isinstance(
+        modes,
+        list,
+    ):
+        mode_count = len(
+            modes
+        )
+    else:
+        mode_count = 0
+
+    rotation = output.get(
+        "transform",
+        output.get(
+            "rotation",
+            "",
+        ),
+    )
+
+    return {
+        "connector":
+            connector,
+        "connected":
+            bool(connected),
+        "enabled":
+            bool(enabled),
+        "primary":
+            priority == 1,
+        "width":
+            int(width)
+            if width is not None
+            else None,
+        "height":
+            int(height)
+            if height is not None
+            else None,
+        "refresh_hz":
+            refresh,
+        "scale":
+            scale,
+        "rotation":
+            str(rotation)
+            if rotation not in {
+                None,
+                "",
+            }
+            else "",
+        "mode_count":
+            mode_count,
+        "modes":
+            [],
+        "source":
+            "kscreen",
+    }
+
+
+def inspect_kscreen():
+    command = Path(
+        KSCREEN_DOCTOR
+    )
+
+    if not command.is_file():
+        return []
+
+    try:
+        result = subprocess.run(
+            [
+                str(command),
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+    except Exception:
+        return []
+
+    if result.returncode != 0:
+        return []
+
+    try:
+        payload = json.loads(
+            result.stdout
+        )
+    except Exception:
+        return []
+
+    raw_outputs = find_output_list(
+        payload
+    )
+
+    if not isinstance(
+        raw_outputs,
+        list,
+    ):
+        return []
+
+    outputs = []
+
+    for raw in raw_outputs:
+        parsed = parse_kscreen_output(
+            raw
+        )
+
+        if parsed is not None:
+            outputs.append(
+                parsed
+            )
+
+    return outputs
+
+
+def inspect_drm():
+    outputs = []
+
+    if not DRM_ROOT.is_dir():
+        return outputs
+
+    try:
+        entries = sorted(
+            DRM_ROOT.glob(
+                "card*-*"
+            )
+        )
+    except Exception:
+        return outputs
+
+    for entry in entries:
+        status_path = (
+            entry
+            / "status"
+        )
+
+        if not status_path.is_file():
+            continue
+
+        status = read_text(
+            status_path
+        ).lower()
+
+        modes = []
+
+        modes_path = (
+            entry
+            / "modes"
+        )
+
+        if modes_path.is_file():
+            try:
+                modes = [
+                    line.strip()
+                    for line
+                    in modes_path.read_text().splitlines()
+                    if line.strip()
+                ]
+            except Exception:
+                modes = []
+
+        enabled_raw = read_text(
+            entry
+            / "enabled"
+        ).lower()
+
+        outputs.append(
+            {
+                "connector":
+                    entry.name,
+                "connected":
+                    status
+                    == "connected",
+                "enabled":
+                    enabled_raw
+                    != "disabled",
+                "primary":
+                    False,
+                "width":
+                    None,
+                "height":
+                    None,
+                "refresh_hz":
+                    None,
+                "scale":
+                    None,
+                "rotation":
+                    "",
+                "mode_count":
+                    len(modes),
+                "modes":
+                    modes,
+                "source":
+                    "drm",
+            }
+        )
+
+    return outputs
+
+
+def merge_outputs(
+    kscreen,
+    drm,
+):
+    if not kscreen:
+        return drm
+
+    by_connector = {
+        item["connector"]:
+            item
+        for item in kscreen
+    }
+
+    for item in drm:
+        connector = item[
+            "connector"
+        ]
+
+        # card1-HDMI-A-1 -> HDMI-A-1
+        simplified = connector
+
+        if "-" in connector:
+            first, rest = connector.split(
+                "-",
+                1,
+            )
+
+            if first.startswith(
+                "card"
+            ):
+                simplified = rest
+
+        match = (
+            by_connector.get(
+                connector
+            )
+            or by_connector.get(
+                simplified
+            )
+        )
+
+        if match is not None:
+            if (
+                not match[
+                    "mode_count"
+                ]
+                and item[
+                    "mode_count"
+                ]
+            ):
+                match[
+                    "mode_count"
+                ] = item[
+                    "mode_count"
+                ]
+
+                match[
+                    "modes"
+                ] = item[
+                    "modes"
+                ]
+
+            continue
+
+        # Keep connected outputs that KScreen did not report.
+        if item[
+            "connected"
+        ]:
+            kscreen.append(
+                item
+            )
+
+    return kscreen
+
+
+def build_report():
+    kscreen = inspect_kscreen()
+    drm = inspect_drm()
+
+    outputs = merge_outputs(
+        kscreen,
+        drm,
+    )
+
+    connected_count = sum(
+        1
+        for item in outputs
+        if item.get(
+            "connected",
+            False,
+        )
+    )
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "provider":
+            "KScreen"
+            if kscreen
+            else "DRM",
+        "session_data":
+            bool(
+                kscreen
+            ),
+        "connected_count":
+            connected_count,
+        "outputs":
+            outputs,
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            sort_keys=True,
+        )
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

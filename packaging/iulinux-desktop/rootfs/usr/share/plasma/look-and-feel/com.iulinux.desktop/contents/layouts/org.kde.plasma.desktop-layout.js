@@ -47,7 +47,7 @@ panel.location = "bottom";
 panel.height = panelHeight;
 panel.alignment = "center";
 panel.lengthMode = "fill";
-panel.hiding = "autohide";
+panel.hiding = "dodgewindows";
 
 const panelView = new ConfigFile(
     plasmaViews,

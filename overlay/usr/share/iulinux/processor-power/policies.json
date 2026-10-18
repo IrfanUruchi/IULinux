@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "policies": [
+    {
+      "id": "asus-rog-g615lm-ultra9-275hx-intel-rapl-mmio",
+      "title": "ASUS ROG Strix G16 G615LM",
+      "status": "experimental",
+      "match": {
+        "sys_vendor": "ASUSTeK COMPUTER INC.",
+        "product_name": "ROG Strix G16 G615LM_G615LM",
+        "board_vendor": "ASUSTeK COMPUTER INC.",
+        "board_name": "G615LM",
+        "cpu_model": "Intel(R) Core(TM) Ultra 9 275HX",
+        "backend_id": "intel-rapl-mmio",
+        "domain_name": "package-0",
+        "semantics": "intel-rapl"
+      },
+      "tested_bios_versions": [
+        "G615LM.338"
+      ],
+      "permissions": {
+        "controls": false,
+        "presets": false,
+        "persistence": false
+      },
+      "telemetry": {
+        "package_power": "turbostat PkgWatt",
+        "package_temperature": "coretemp",
+        "vrm_temperature": "unavailable"
+      },
+      "evidence": [
+        {
+          "pl1_w": 45,
+          "pl2_w": 90,
+          "classification": "factory-observed",
+          "notes": "Previously observed platform values. Not inferred from powercap maximum fields."
+        },
+        {
+          "pl1_w": 90,
+          "pl2_w": 90,
+          "classification": "experimental-tested"
+        },
+        {
+          "pl1_w": 110,
+          "pl2_w": 150,
+          "classification": "experimental-tested"
+        },
+        {
+          "pl1_w": 115,
+          "pl2_w": 150,
+          "classification": "experimental-tested"
+        },
+        {
+          "pl1_w": 135,
+          "pl2_w": 160,
+          "classification": "experimental-thermal-limit",
+          "notes": "180 second CPU-only matrix workload reached 96 C and thermal throttling was observed."
+        }
+      ],
+      "session_control": {
+        "development_enabled": true,
+        "persistence": false,
+        "recommended": {
+          "pl1_w": 45,
+          "pl2_w": 90
+        },
+        "notes": "Session-only processor control. Recommended remains 45 W / 90 W. Custom upper limits are resolved dynamically from the processor's sustained PL1 and short-term PL2 constraints. Backend-defined peak-power and unrelated platform-power values never define PL1 or PL2 ranges. Very low limits can severely reduce performance and responsiveness. Very high limits can increase temperature, fan noise and throttling while providing diminishing performance gains. Persistence remains disabled.",
+        "custom": {
+          "pl1_w": {
+            "min": 5,
+            "step": 1,
+            "max_source": "detected-role"
+          },
+          "pl2_w": {
+            "min": 5,
+            "step": 1,
+            "max_source": "detected-role"
+          }
+        }
+      }
+    }
+  ]
+}

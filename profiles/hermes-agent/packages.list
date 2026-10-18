@@ -1,0 +1,6 @@
+# Ubuntu APT packages only; opt-in; no third-party repos.
+git
+curl
+xz-utils
+ripgrep
+ffmpeg

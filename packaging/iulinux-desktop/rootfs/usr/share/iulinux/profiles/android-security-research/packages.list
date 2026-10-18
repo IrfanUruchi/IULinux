@@ -1,0 +1,5 @@
+# Ubuntu APT packages only; opt-in; no third-party repos.
+adb
+fastboot
+android-sdk-platform-tools-common
+apktool

@@ -1,0 +1,581 @@
+#!/usr/bin/python3
+
+import json
+import os
+import platform
+import subprocess
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+DMI_ROOT = Path(
+    os.environ.get(
+        "IULINUX_DMI_ROOT",
+        "/sys/class/dmi/id",
+    )
+)
+
+CPUINFO = Path(
+    os.environ.get(
+        "IULINUX_CPUINFO",
+        "/proc/cpuinfo",
+    )
+)
+
+STATUS_HELPER = os.environ.get(
+    "IULINUX_PROCESSOR_POWER_STATUS",
+    "/usr/lib/iulinux/iulinux-processor-power-status",
+)
+
+POLICY_DB = Path(
+    os.environ.get(
+        "IULINUX_PROCESSOR_POWER_POLICY_DB",
+        "/usr/share/iulinux/processor-power/policies.json",
+    )
+)
+
+
+def read_text(path):
+    try:
+        return path.read_text(
+            errors="replace",
+        ).strip()
+    except Exception:
+        return ""
+
+
+def read_cpu_model():
+    text = read_text(
+        CPUINFO
+    )
+
+    for raw_line in text.splitlines():
+        if ":" not in raw_line:
+            continue
+
+        key, value = raw_line.split(
+            ":",
+            1,
+        )
+
+        if key.strip().lower() == "model name":
+            value = value.strip()
+
+            if value:
+                return value
+
+    return ""
+
+
+def machine_identity():
+    fields = {
+        "sys_vendor": "sys_vendor",
+        "product_name": "product_name",
+        "product_version": "product_version",
+        "board_vendor": "board_vendor",
+        "board_name": "board_name",
+        "bios_version": "bios_version",
+    }
+
+    result = {
+        key: read_text(
+            DMI_ROOT / filename
+        )
+        for key, filename
+        in fields.items()
+    }
+
+    result["cpu_model"] = (
+        read_cpu_model()
+    )
+
+    result["architecture"] = (
+        platform.machine()
+    )
+
+    return result
+
+
+def load_detector_report():
+    try:
+        result = subprocess.run(
+            [
+                STATUS_HELPER,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+
+        if result.returncode != 0:
+            return (
+                {
+                    "capability_detected": False,
+                    "selected_domain": None,
+                },
+                "Processor power detector returned a non-zero status.",
+            )
+
+        data = json.loads(
+            result.stdout
+        )
+
+        if not isinstance(
+            data,
+            dict,
+        ):
+            raise ValueError(
+                "detector report is not an object"
+            )
+
+        return (
+            data,
+            "",
+        )
+
+    except Exception as exc:
+        return (
+            {
+                "capability_detected": False,
+                "selected_domain": None,
+            },
+            (
+                "Processor power detector could not be read: "
+                + str(exc)
+            ),
+        )
+
+
+def load_policy_database():
+    try:
+        data = json.loads(
+            POLICY_DB.read_text()
+        )
+
+        if (
+            not isinstance(data, dict)
+            or not isinstance(
+                data.get("policies"),
+                list,
+            )
+        ):
+            raise ValueError(
+                "invalid policy database structure"
+            )
+
+        return data
+
+    except Exception:
+        return {
+            "schema_version": 0,
+            "policies": [],
+        }
+
+
+def match_values(
+    identity,
+    domain,
+):
+    return {
+        **identity,
+        "backend_id":
+            domain.get(
+                "backend_id",
+                "",
+            ),
+        "domain_name":
+            domain.get(
+                "name",
+                "",
+            ),
+        "semantics":
+            domain.get(
+                "semantics",
+                "",
+            ),
+    }
+
+
+def policy_hardware_matches(
+    policy,
+    values,
+):
+    requirements = policy.get(
+        "match",
+        {},
+    )
+
+    if not requirements:
+        return False
+
+    for key, expected in requirements.items():
+        actual = values.get(
+            key,
+            "",
+        )
+
+        if actual != expected:
+            return False
+
+    return True
+
+
+def effective_permissions(
+    policy,
+    firmware_validated,
+):
+    denied = {
+        "controls": False,
+        "presets": False,
+        "persistence": False,
+    }
+
+    if policy is None:
+        return denied
+
+    if not firmware_validated:
+        return denied
+
+    if policy.get("status") != "validated":
+        return denied
+
+    configured = policy.get(
+        "permissions",
+        {},
+    )
+
+    return {
+        "controls":
+            bool(
+                configured.get(
+                    "controls",
+                    False,
+                )
+            ),
+        "presets":
+            bool(
+                configured.get(
+                    "presets",
+                    False,
+                )
+            ),
+        "persistence":
+            bool(
+                configured.get(
+                    "persistence",
+                    False,
+                )
+            ),
+    }
+
+
+def build_report():
+    identity = machine_identity()
+
+    detector, detector_error = (
+        load_detector_report()
+    )
+
+    capability = bool(
+        detector.get(
+            "capability_detected",
+            False,
+        )
+    )
+
+    domain = detector.get(
+        "selected_domain"
+    )
+
+    notes = []
+
+    if detector_error:
+        notes.append(
+            detector_error
+        )
+
+    if not capability or not domain:
+        notes.append(
+            "No supported processor power-control domain is available for policy validation."
+        )
+
+        return {
+            "schema_version":
+                SCHEMA_VERSION,
+            "read_only":
+                True,
+            "machine":
+                identity,
+            "capability_detected":
+                capability,
+            "backend":
+                None,
+            "policy_match":
+                False,
+            "policy_id":
+                None,
+            "policy_title":
+                None,
+            "policy_status":
+                "no-capability",
+            "firmware_validated":
+                False,
+            "effective_permissions":
+                effective_permissions(
+                    None,
+                    False,
+                ),
+            "policy":
+                None,
+            "notes":
+                notes,
+        }
+
+    backend = {
+        "backend_id":
+            domain.get(
+                "backend_id",
+                "",
+            ),
+        "backend_name":
+            domain.get(
+                "backend_name",
+                "",
+            ),
+        "domain_name":
+            domain.get(
+                "name",
+                "",
+            ),
+        "semantics":
+            domain.get(
+                "semantics",
+                "",
+            ),
+    }
+
+    database = (
+        load_policy_database()
+    )
+
+    values = match_values(
+        identity,
+        domain,
+    )
+
+    matches = []
+
+    for policy in database.get(
+        "policies",
+        [],
+    ):
+        if policy_hardware_matches(
+            policy,
+            values,
+        ):
+            matches.append(
+                policy
+            )
+
+    if len(matches) > 1:
+        notes.append(
+            "Multiple IULinux processor-power policies match this hardware. Controls are disabled until the policy database is corrected."
+        )
+
+        return {
+            "schema_version":
+                SCHEMA_VERSION,
+            "read_only":
+                True,
+            "machine":
+                identity,
+            "capability_detected":
+                True,
+            "backend":
+                backend,
+            "policy_match":
+                False,
+            "policy_id":
+                None,
+            "policy_title":
+                None,
+            "policy_status":
+                "ambiguous-policy",
+            "firmware_validated":
+                False,
+            "effective_permissions":
+                effective_permissions(
+                    None,
+                    False,
+                ),
+            "policy":
+                None,
+            "notes":
+                notes,
+        }
+
+    matched = (
+        matches[0]
+        if len(matches) == 1
+        else None
+    )
+
+    if matched is None:
+        notes.append(
+            "This hardware and processor-power backend have not been validated by IULinux."
+        )
+
+        return {
+            "schema_version":
+                SCHEMA_VERSION,
+            "read_only":
+                True,
+            "machine":
+                identity,
+            "capability_detected":
+                True,
+            "backend":
+                backend,
+            "policy_match":
+                False,
+            "policy_id":
+                None,
+            "policy_title":
+                None,
+            "policy_status":
+                "unvalidated",
+            "firmware_validated":
+                False,
+            "effective_permissions":
+                effective_permissions(
+                    None,
+                    False,
+                ),
+            "policy":
+                None,
+            "notes":
+                notes,
+        }
+
+    tested_bios = matched.get(
+        "tested_bios_versions",
+        [],
+    )
+
+    bios = identity.get(
+        "bios_version",
+        "",
+    )
+
+    firmware_validated = (
+        bool(tested_bios)
+        and bool(bios)
+        and bios in tested_bios
+    )
+
+    policy_status = matched.get(
+        "status",
+        "unvalidated",
+    )
+
+    if not firmware_validated:
+        policy_status = (
+            "firmware-unverified"
+        )
+
+        notes.append(
+            "The machine family matches an IULinux policy, but this firmware version has not been validated."
+        )
+
+    elif policy_status == "experimental":
+        session_control = matched.get(
+            "session_control",
+            {},
+        )
+
+        if (
+            isinstance(
+                session_control,
+                dict,
+            )
+            and session_control.get(
+                "development_enabled",
+                False,
+            )
+            and not session_control.get(
+                "persistence",
+                True,
+            )
+        ):
+            notes.append(
+                "This machine has an experimental IULinux validation record. "
+                "Session-only processor controls are available; persistent "
+                "changes remain disabled."
+            )
+        else:
+            notes.append(
+                "This machine has an experimental IULinux validation record. "
+                "Processor controls remain disabled."
+            )
+
+    elif policy_status == "validated":
+        notes.append(
+            "This exact machine, firmware and backend match an IULinux validation policy."
+        )
+
+    else:
+        notes.append(
+            "The matching IULinux policy does not authorize processor controls."
+        )
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "read_only":
+            True,
+        "machine":
+            identity,
+        "capability_detected":
+            True,
+        "backend":
+            backend,
+        "policy_match":
+            True,
+        "policy_id":
+            matched.get(
+                "id"
+            ),
+        "policy_title":
+            matched.get(
+                "title"
+            ),
+        "policy_status":
+            policy_status,
+        "firmware_validated":
+            firmware_validated,
+        "effective_permissions":
+            effective_permissions(
+                matched,
+                firmware_validated,
+            ),
+        "policy":
+            matched,
+        "notes":
+            notes,
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

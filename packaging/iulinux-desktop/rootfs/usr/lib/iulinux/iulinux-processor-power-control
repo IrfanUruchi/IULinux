@@ -1,0 +1,1062 @@
+#!/usr/bin/python3
+
+import fcntl
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+
+TESTING = (
+    os.environ.get(
+        "IULINUX_PROCESSOR_POWER_TESTING"
+    )
+    == "1"
+)
+
+if TESTING:
+    STATUS_HELPER = os.environ.get(
+        "IULINUX_PROCESSOR_POWER_STATUS",
+        "",
+    )
+
+    POLICY_HELPER = os.environ.get(
+        "IULINUX_PROCESSOR_POWER_POLICY",
+        "",
+    )
+
+    LOCK_PATH = Path(
+        os.environ.get(
+            "IULINUX_PROCESSOR_POWER_LOCK",
+            "/tmp/iulinux-processor-power-test.lock",
+        )
+    )
+
+    TEST_ROOT = Path(
+        os.environ.get(
+            "IULINUX_PROCESSOR_POWER_TEST_ROOT",
+            "/tmp",
+        )
+    )
+else:
+    STATUS_HELPER = (
+        "/usr/lib/iulinux/"
+        "iulinux-processor-power-status"
+    )
+
+    POLICY_HELPER = (
+        "/usr/lib/iulinux/"
+        "iulinux-processor-power-policy"
+    )
+
+    LOCK_PATH = Path(
+        "/run/lock/"
+        "iulinux-processor-power-control.lock"
+    )
+
+    TEST_ROOT = None
+
+
+def fail(
+    message,
+    code=1,
+):
+    print(
+        message,
+        file=sys.stderr,
+    )
+
+    raise SystemExit(
+        code
+    )
+
+
+def helper_environment():
+    if TESTING:
+        return os.environ.copy()
+
+    return {
+        "PATH":
+            "/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG":
+            "C.UTF-8",
+        "LC_ALL":
+            "C.UTF-8",
+    }
+
+
+def run_json_helper(
+    path,
+    name,
+):
+    if not path:
+        fail(
+            f"{name} helper is not configured"
+        )
+
+    try:
+        result = subprocess.run(
+            [
+                path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+            env=helper_environment(),
+        )
+    except Exception as exc:
+        fail(
+            f"Unable to execute {name}: {exc}"
+        )
+
+    if result.returncode != 0:
+        message = (
+            result.stderr.strip()
+            or result.stdout.strip()
+        )
+
+        fail(
+            message
+            or f"{name} returned an error"
+        )
+
+    try:
+        data = json.loads(
+            result.stdout
+        )
+    except Exception as exc:
+        fail(
+            f"{name} returned invalid JSON: {exc}"
+        )
+
+    if not isinstance(
+        data,
+        dict,
+    ):
+        fail(
+            f"{name} report is not an object"
+        )
+
+    return data
+
+
+def require_policy():
+    report = run_json_helper(
+        POLICY_HELPER,
+        "processor power policy",
+    )
+
+    if not report.get(
+        "capability_detected",
+        False,
+    ):
+        fail(
+            "Processor power control is unavailable "
+            "on this computer."
+        )
+
+    if not report.get(
+        "policy_match",
+        False,
+    ):
+        fail(
+            "This computer does not match an "
+            "IULinux processor power policy."
+        )
+
+    if not report.get(
+        "firmware_validated",
+        False,
+    ):
+        fail(
+            "The current firmware version has not "
+            "been tested for processor power control."
+        )
+
+    policy = report.get(
+        "policy"
+    )
+
+    if not isinstance(
+        policy,
+        dict,
+    ):
+        fail(
+            "The matching processor power policy "
+            "is unavailable."
+        )
+
+    control = policy.get(
+        "session_control"
+    )
+
+    if not isinstance(
+        control,
+        dict,
+    ):
+        fail(
+            "This processor policy does not enable "
+            "session control."
+        )
+
+    if not control.get(
+        "development_enabled",
+        False,
+    ):
+        fail(
+            "Processor session control is disabled "
+            "by policy."
+        )
+
+    if control.get(
+        "persistence",
+        True,
+    ):
+        fail(
+            "Refusing a development policy that "
+            "requests persistent processor limits."
+        )
+
+    recommended = control.get(
+        "recommended"
+    )
+
+    if not isinstance(
+        recommended,
+        dict,
+    ):
+        fail(
+            "Recommended processor limits are "
+            "missing from policy."
+        )
+
+    try:
+        pl1_w = int(
+            recommended["pl1_w"]
+        )
+
+        pl2_w = int(
+            recommended["pl2_w"]
+        )
+    except Exception:
+        fail(
+            "Recommended processor limits are invalid."
+        )
+
+    if (
+        pl1_w <= 0
+        or pl2_w <= 0
+        or pl1_w > pl2_w
+    ):
+        fail(
+            "Recommended processor limits failed "
+            "policy validation."
+        )
+
+    return (
+        report,
+        pl1_w,
+        pl2_w,
+    )
+
+
+def require_status(
+    policy_report,
+):
+    status = run_json_helper(
+        STATUS_HELPER,
+        "processor power detector",
+    )
+
+    domain = status.get(
+        "selected_domain"
+    )
+
+    if not isinstance(
+        domain,
+        dict,
+    ):
+        fail(
+            "No processor power domain is available."
+        )
+
+    policy_backend = (
+        policy_report.get(
+            "backend"
+        )
+        or {}
+    )
+
+    if (
+        domain.get("backend_id")
+        != policy_backend.get("backend_id")
+    ):
+        fail(
+            "Processor backend changed since "
+            "policy validation."
+        )
+
+    if (
+        domain.get("name")
+        != policy_backend.get("domain_name")
+    ):
+        fail(
+            "Processor power domain changed since "
+            "policy validation."
+        )
+
+    if (
+        domain.get("semantics")
+        != "intel-rapl"
+    ):
+        fail(
+            "This development writer currently "
+            "supports Intel RAPL semantics only."
+        )
+
+    if (
+        domain.get("backend_id")
+        != "intel-rapl-mmio"
+    ):
+        fail(
+            "This development writer currently "
+            "supports Intel RAPL MMIO only."
+        )
+
+    return (
+        status,
+        domain,
+    )
+
+
+def constraint_for_role(
+    domain,
+    role,
+):
+    matches = [
+        item
+        for item in domain.get(
+            "constraints",
+            [],
+        )
+        if item.get("role") == role
+    ]
+
+    if len(matches) != 1:
+        fail(
+            f"Expected exactly one {role} "
+            f"constraint, found {len(matches)}."
+        )
+
+    item = matches[0]
+
+    try:
+        index = int(
+            item["index"]
+        )
+    except Exception:
+        fail(
+            f"{role} constraint index is invalid."
+        )
+
+    return (
+        item,
+        index,
+    )
+
+
+def control_path(
+    domain,
+    index,
+):
+    domain_path = Path(
+        str(
+            domain.get(
+                "path",
+                "",
+            )
+        )
+    )
+
+    if TESTING:
+        resolved_test_root = (
+            TEST_ROOT.resolve()
+        )
+
+        root_text = str(
+            resolved_test_root
+        )
+
+        if not (
+            root_text.startswith(
+                "/tmp/"
+            )
+            or root_text.startswith(
+                "/var/tmp/"
+            )
+        ):
+            fail(
+                "Test processor power root must remain "
+                "under /tmp or /var/tmp."
+            )
+
+        try:
+            domain_path.resolve().relative_to(
+                resolved_test_root
+            )
+        except Exception:
+            fail(
+                "Test processor domain escaped "
+                "the fake powercap root."
+            )
+    else:
+        if not str(
+            domain_path
+        ).startswith(
+            "/sys/class/powercap/"
+        ):
+            fail(
+                "Processor power domain is outside "
+                "the kernel powercap tree."
+            )
+
+    path = (
+        domain_path
+        / (
+            f"constraint_{index}"
+            "_power_limit_uw"
+        )
+    )
+
+    if not path.is_file():
+        fail(
+            f"Missing processor control file: {path}"
+        )
+
+    return path
+
+
+def read_limit(
+    path,
+):
+    try:
+        value = int(
+            path.read_text().strip()
+        )
+    except Exception as exc:
+        fail(
+            f"Unable to read {path}: {exc}"
+        )
+
+    if value <= 0:
+        fail(
+            f"Invalid processor power value in {path}"
+        )
+
+    return value
+
+
+def write_limit(
+    path,
+    value,
+):
+    try:
+        path.write_text(
+            str(value) + "\n"
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to write {path}: {exc}"
+        )
+
+    try:
+        actual = int(
+            path.read_text().strip()
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Unable to verify {path}: {exc}"
+        )
+
+    if actual != value:
+        raise RuntimeError(
+            f"Processor power readback failed for "
+            f"{path}: requested {value}, got {actual}"
+        )
+
+
+def apply_pair(
+    pl1_path,
+    pl2_path,
+    target_pl1,
+    target_pl2,
+    inject_failure=False,
+):
+    current_pl1 = read_limit(
+        pl1_path
+    )
+
+    current_pl2 = read_limit(
+        pl2_path
+    )
+
+    if target_pl1 > target_pl2:
+        raise RuntimeError(
+            "PL1 must not exceed PL2."
+        )
+
+    # Keep the intermediate state sensible.
+    #
+    # If the new PL1 fits under the currently active PL2,
+    # change PL1 first. Otherwise raise PL2 first.
+    if target_pl1 <= current_pl2:
+        operations = [
+            (
+                pl1_path,
+                target_pl1,
+            ),
+            (
+                pl2_path,
+                target_pl2,
+            ),
+        ]
+    else:
+        operations = [
+            (
+                pl2_path,
+                target_pl2,
+            ),
+            (
+                pl1_path,
+                target_pl1,
+            ),
+        ]
+
+    for position, (
+        path,
+        value,
+    ) in enumerate(
+        operations
+    ):
+        write_limit(
+            path,
+            value,
+        )
+
+        if (
+            inject_failure
+            and position == 0
+        ):
+            raise RuntimeError(
+                "Injected test failure after "
+                "the first processor-power write."
+            )
+
+
+def apply_target(
+    policy_report,
+    domain,
+    target_pl1_w,
+    target_pl2_w,
+    mode,
+):
+    (
+        _pl1,
+        pl1_index,
+    ) = constraint_for_role(
+        domain,
+        "sustained",
+    )
+
+    (
+        _pl2,
+        pl2_index,
+    ) = constraint_for_role(
+        domain,
+        "short-term",
+    )
+
+    pl1_path = control_path(
+        domain,
+        pl1_index,
+    )
+
+    pl2_path = control_path(
+        domain,
+        pl2_index,
+    )
+
+    before_pl1 = read_limit(
+        pl1_path
+    )
+
+    before_pl2 = read_limit(
+        pl2_path
+    )
+
+    target_pl1 = (
+        target_pl1_w
+        * 1_000_000
+    )
+
+    target_pl2 = (
+        target_pl2_w
+        * 1_000_000
+    )
+
+    if target_pl1 > target_pl2:
+        fail(
+            "Sustained power must not exceed "
+            "short-term power.",
+            64,
+        )
+
+    inject_failure = (
+        TESTING
+        and os.environ.get(
+            "IULINUX_PROCESSOR_POWER_TEST_FAIL_AFTER_FIRST_WRITE"
+        )
+        == "1"
+    )
+
+    try:
+        apply_pair(
+            pl1_path,
+            pl2_path,
+            target_pl1,
+            target_pl2,
+            inject_failure=inject_failure,
+        )
+
+    except Exception as exc:
+        original_error = str(
+            exc
+        )
+
+        rollback_error = None
+
+        try:
+            apply_pair(
+                pl1_path,
+                pl2_path,
+                before_pl1,
+                before_pl2,
+                inject_failure=False,
+            )
+
+        except Exception as rollback_exc:
+            rollback_error = str(
+                rollback_exc
+            )
+
+        if rollback_error:
+            fail(
+                "Processor power update failed and "
+                "rollback also failed. "
+                f"Update error: {original_error}. "
+                f"Rollback error: {rollback_error}",
+                74,
+            )
+
+        fail(
+            "Processor power update failed. "
+            "Previous limits were restored. "
+            + original_error,
+            70,
+        )
+
+    after_pl1 = read_limit(
+        pl1_path
+    )
+
+    after_pl2 = read_limit(
+        pl2_path
+    )
+
+    if (
+        after_pl1 != target_pl1
+        or after_pl2 != target_pl2
+    ):
+        fail(
+            "Processor power limits changed after "
+            "successful readback.",
+            74,
+        )
+
+    result = {
+        "status":
+            "ok",
+        "mode":
+            mode,
+        "session_only":
+            True,
+        "policy_id":
+            policy_report.get(
+                "policy_id"
+            ),
+        "before": {
+            "pl1_w":
+                before_pl1
+                / 1_000_000,
+            "pl2_w":
+                before_pl2
+                / 1_000_000,
+        },
+        "after": {
+            "pl1_w":
+                after_pl1
+                / 1_000_000,
+            "pl2_w":
+                after_pl2
+                / 1_000_000,
+        },
+    }
+
+    print(
+        json.dumps(
+            result,
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+def custom_spec(
+    policy_report,
+    status_report,
+):
+    policy = (
+        policy_report.get(
+            "policy"
+        )
+        or {}
+    )
+
+    control = policy.get(
+        "session_control"
+    )
+
+    if not isinstance(
+        control,
+        dict,
+    ):
+        fail(
+            "Processor session-control policy "
+            "is unavailable."
+        )
+
+    custom = control.get(
+        "custom"
+    )
+
+    if not isinstance(
+        custom,
+        dict,
+    ):
+        fail(
+            "Custom processor limits are not "
+            "enabled by policy."
+        )
+
+    detected_ranges = (
+        status_report.get(
+            "control_ranges"
+        )
+        or {}
+    )
+
+    result = {}
+
+    for key in (
+        "pl1_w",
+        "pl2_w",
+    ):
+        raw = custom.get(
+            key
+        )
+
+        if not isinstance(
+            raw,
+            dict,
+        ):
+            fail(
+                f"Custom {key} policy is invalid."
+            )
+
+        if (
+            raw.get(
+                "max_source"
+            )
+            != "detected-role"
+        ):
+            fail(
+                f"Custom {key} must use "
+                "the detected PL role ceiling."
+            )
+
+        detected = (
+            detected_ranges.get(
+                key
+            )
+            or {}
+        )
+
+        try:
+            minimum = int(
+                raw["min"]
+            )
+
+            step = int(
+                raw["step"]
+            )
+
+            maximum = int(
+                math.floor(
+                    float(
+                        detected["max_w"]
+                    )
+                )
+            )
+
+        except Exception:
+            fail(
+                f"Custom {key} range is unavailable."
+            )
+
+        detected_minimum = (
+            detected.get(
+                "min_w"
+            )
+        )
+
+        if detected_minimum is not None:
+            try:
+                detected_minimum = int(
+                    math.ceil(
+                        float(
+                            detected_minimum
+                        )
+                    )
+                )
+
+                minimum = max(
+                    minimum,
+                    detected_minimum,
+                )
+
+            except Exception:
+                fail(
+                    f"Detected {key} minimum is invalid."
+                )
+
+        if (
+            minimum <= 0
+            or maximum < minimum
+            or step <= 0
+        ):
+            fail(
+                f"Custom {key} range failed validation."
+            )
+
+        result[key] = {
+            "min":
+                minimum,
+            "max":
+                maximum,
+            "step":
+                step,
+            "max_source":
+                detected.get(
+                    "max_source",
+                    "unavailable",
+                ),
+        }
+
+    return result
+
+
+def validate_custom_value(
+    value,
+    spec,
+    label,
+):
+    if (
+        value < spec["min"]
+        or value > spec["max"]
+    ):
+        fail(
+            f"{label} must be between "
+            f"{spec['min']} W and "
+            f"{spec['max']} W.",
+            64,
+        )
+
+    if (
+        value - spec["min"]
+    ) % spec["step"] != 0:
+        fail(
+            f"{label} must use "
+            f"{spec['step']} W steps.",
+            64,
+        )
+
+
+def apply_recommended():
+    (
+        policy_report,
+        recommended_pl1_w,
+        recommended_pl2_w,
+    ) = require_policy()
+
+    (
+        _status,
+        domain,
+    ) = require_status(
+        policy_report
+    )
+
+    apply_target(
+        policy_report,
+        domain,
+        recommended_pl1_w,
+        recommended_pl2_w,
+        "recommended",
+    )
+
+
+def apply_custom(
+    raw_pl1,
+    raw_pl2,
+):
+    (
+        policy_report,
+        _recommended_pl1_w,
+        _recommended_pl2_w,
+    ) = require_policy()
+
+    try:
+        pl1_w = int(
+            raw_pl1
+        )
+
+        pl2_w = int(
+            raw_pl2
+        )
+
+    except Exception:
+        fail(
+            "Custom processor limits must be "
+            "whole watts.",
+            64,
+        )
+
+    (
+        status,
+        domain,
+    ) = require_status(
+        policy_report
+    )
+
+    specs = custom_spec(
+        policy_report,
+        status,
+    )
+
+    validate_custom_value(
+        pl1_w,
+        specs["pl1_w"],
+        "Sustained power",
+    )
+
+    validate_custom_value(
+        pl2_w,
+        specs["pl2_w"],
+        "Short-term power",
+    )
+
+    if pl1_w > pl2_w:
+        fail(
+            "Sustained power must not exceed "
+            "short-term power.",
+            64,
+        )
+
+    apply_target(
+        policy_report,
+        domain,
+        pl1_w,
+        pl2_w,
+        "custom",
+    )
+
+
+def main():
+    if not TESTING:
+        if os.geteuid() != 0:
+            fail(
+                "This helper must be invoked "
+                "through Polkit/pkexec.",
+                77,
+            )
+
+    if len(sys.argv) < 2:
+        fail(
+            "Usage: "
+            "iulinux-processor-power-control "
+            "{apply-recommended|apply-custom PL1_W PL2_W}",
+            64,
+        )
+
+    operation = sys.argv[1]
+
+    if operation == "apply-recommended":
+        if len(sys.argv) != 2:
+            fail(
+                "apply-recommended does not accept "
+                "additional arguments.",
+                64,
+            )
+
+    elif operation == "apply-custom":
+        if len(sys.argv) != 4:
+            fail(
+                "Usage: "
+                "iulinux-processor-power-control "
+                "apply-custom PL1_W PL2_W",
+                64,
+            )
+
+    else:
+        fail(
+            "Unsupported processor power operation.",
+            64,
+        )
+
+    LOCK_PATH.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+        mode=0o755,
+    )
+
+    with LOCK_PATH.open(
+        "a+"
+    ) as lock:
+        fcntl.flock(
+            lock.fileno(),
+            fcntl.LOCK_EX,
+        )
+
+        if operation == "apply-recommended":
+            apply_recommended()
+        else:
+            apply_custom(
+                sys.argv[2],
+                sys.argv[3],
+            )
+
+
+if __name__ == "__main__":
+    main()

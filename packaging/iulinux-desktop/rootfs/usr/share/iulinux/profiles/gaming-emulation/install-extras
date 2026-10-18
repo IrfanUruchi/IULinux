@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Explicit, per-user optional Classic Emulation Flatpak setup.
+set -Eeuo pipefail
+usage() {
+  cat <<'HELP'
+Usage: install-extras --status
+       install-extras --install dosbox-staging|ppsspp|all
+
+Installs only selected upstream-supported Flatpak emulators into YOUR user account.
+Does not run as root, change system remotes, or install unrequested software.
+HELP
+}
+case "${1:-}" in
+    --status)
+        if ! command -v flatpak >/dev/null 2>&1; then
+            echo '[INFO] Flatpak not installed. Install the optional IULinux Classic Emulation profile first.'
+            exit 0
+        fi
+        echo '=== Per-user Classic Emulation Flatpak status ==='
+        flatpak list --user --app --columns=application | grep -E '^(io\.github\.dosbox-staging|org\.ppsspp\.PPSSPP)$' || true
+        exit 0
+        ;;
+    --install)
+        ;;
+    *) usage; exit 2 ;;
+esac
+if (( EUID == 0 )); then
+    echo '[STOP] Run as a normal user, never with sudo.' >&2
+    exit 1
+fi
+case "${2:-}" in
+    dosbox-staging) apps=(io.github.dosbox-staging) ;;
+    ppsspp) apps=(org.ppsspp.PPSSPP) ;;
+    all) apps=(io.github.dosbox-staging org.ppsspp.PPSSPP) ;;
+    *) usage; exit 2 ;;
+esac
+if ! command -v flatpak >/dev/null 2>&1; then
+    echo '[STOP] Flatpak is missing; install the Classic Emulation profile first.' >&2
+    exit 1
+fi
+if [[ ! -t 0 ]]; then
+    echo '[STOP] This action requires an interactive terminal for explicit consent.' >&2
+    exit 1
+fi
+cat <<'NOTICE'
+This optional step will use Flathub, a THIRD-PARTY software repository.
+These emulators will be installed for your user only, NOT as Ubuntu APT packages.
+Inspect Flatpak permissions and download information before accepting.
+NOTICE
+printf 'Continue with the selected apps? Type YES: '
+read -r consent
+[[ "$consent" == 'YES' ]] || { echo '[CANCEL] No changes requested'; exit 0; }
+if ! flatpak remotes --user --columns=name | grep -Fxq flathub; then
+    printf 'Add the Flathub repository for YOUR user account? Type YES: '
+    read -r consent
+    [[ "$consent" == 'YES' ]] || { echo '[CANCEL] Flathub not added'; exit 0; }
+    flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+else
+    echo '[INFO] Existing user Flathub remote found. Review its source if it was not configured by you.'
+    flatpak remotes --user --columns=name,url | grep '^flathub[[:space:]]' || true
+fi
+# Leave confirmation/permissions enabled. Never pass -y or --assumeyes.
+flatpak install --user flathub "${apps[@]}"

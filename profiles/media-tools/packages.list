@@ -1,0 +1,7 @@
+# IULinux optional Media Tools profile
+
+# Media processing
+ffmpeg
+
+# Media inspection
+mediainfo

@@ -187,6 +187,26 @@ grep -q 'Best-effort rollback of architectures introduced by a failed install' \
     "${ROOTFS}/usr/bin/iulinux-profile" ||
     fail "failed-install architecture rollback missing"
 
+grep -qF 'package_required_by_other_profile()' \
+    "${ROOTFS}/usr/lib/iulinux/profile-remove" ||
+    fail "cross-profile requested-package preservation missing"
+
+grep -qF 'Package preserved; required by another profile' \
+    "${ROOTFS}/usr/lib/iulinux/profile-remove" ||
+    fail "shared explicit package preservation missing"
+
+grep -qF 'Dependency preserved; required by another profile' \
+    "${ROOTFS}/usr/lib/iulinux/profile-remove" ||
+    fail "shared dependency preservation missing"
+
+grep -qF 'Residual package preserved; required by another profile' \
+    "${ROOTFS}/usr/lib/iulinux/profile-remove" ||
+    fail "shared residual package preservation missing"
+
+grep -qF 'would remove package required by another installed profile' \
+    "${ROOTFS}/usr/lib/iulinux/profile-remove" ||
+    fail "cross-profile APT simulation safety gate missing"
+
 grep -q 'Architecture preserved; required by another profile' \
     "${ROOTFS}/usr/lib/iulinux/profile-remove" ||
     fail "cross-profile architecture preservation missing"

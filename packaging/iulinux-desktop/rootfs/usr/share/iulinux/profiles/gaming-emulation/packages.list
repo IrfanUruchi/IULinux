@@ -1,0 +1,5 @@
+# Ubuntu APT packages only. Profile install does not add external repositories.
+# DOSBox Staging and PPSSPP are NOT available through the configured Ubuntu APT repos.
+# See README.md for explicit, per-user optional Flathub setup.
+scummvm
+flatpak

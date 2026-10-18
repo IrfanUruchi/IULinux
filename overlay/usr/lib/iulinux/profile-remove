@@ -51,6 +51,50 @@ package_id()
     fi
 }
 
+package_required_by_other_profile()
+{
+    local candidate="$1"
+    local candidate_id
+    local other_state
+    local requested
+
+    candidate_id="$(package_id "${candidate}")"
+
+    for other_state in "${STATE_DIR}"/*; do
+        [[ -d "${other_state}" ]] || continue
+        [[ "${other_state}" != "${state}" ]] || continue
+        [[ -f "${other_state}/installed" ]] || continue
+        [[ -f "${other_state}/packages-requested" ]] || continue
+
+        while IFS= read -r requested; do
+            [[ -n "${requested}" ]] || continue
+
+            if [[ "${candidate_id}" == "$(package_id "${requested}")" ]]; then
+                return 0
+            fi
+        done < "${other_state}/packages-requested"
+    done
+
+    return 1
+}
+
+assert_simulation_preserves_other_profiles()
+{
+    local simulation="$1"
+    local context="$2"
+    local planned
+
+    while IFS= read -r planned; do
+        [[ -n "${planned}" ]] || continue
+
+        if package_required_by_other_profile "${planned}"; then
+            fail "${context} would remove package required by another installed profile: ${planned}"
+        fi
+    done < <(
+        awk '/^Remv / {print $2}' <<<"${simulation}"
+    )
+}
+
 snapshot_packages()
 {
     LC_ALL=C dpkg-query -W \
@@ -76,18 +120,34 @@ for pkg in "${owned_packages[@]}"; do
     fi
 done
 
+removable_owned=()
+
+for pkg in "${installed_owned[@]}"; do
+    if package_required_by_other_profile "${pkg}"; then
+        echo "[INFO] Package preserved; required by another profile: ${pkg}"
+        continue
+    fi
+
+    removable_owned+=("${pkg}")
+done
+
 echo "============================================"
 echo " IULinux profile removal plan: ${PROFILE_NAME}"
 echo "============================================"
 echo
 echo "Explicit packages owned:     ${#owned_packages[@]}"
 echo "Currently installed owned:   ${#installed_owned[@]}"
+echo "Safe to remove now:          ${#removable_owned[@]}"
 
-if (( ${#installed_owned[@]} )); then
+if (( ${#removable_owned[@]} )); then
     simulation="$(
         LC_ALL=C apt-get -s remove --no-auto-remove \
-            "${installed_owned[@]}"
+            "${removable_owned[@]}"
     )"
+
+    assert_simulation_preserves_other_profiles \
+        "${simulation}" \
+        "Explicit package removal"
 
     while IFS= read -r planned; do
         [[ -n "${planned}" ]] || continue
@@ -217,14 +277,14 @@ fi
 
 # Remove only explicit packages that this profile owns.
 # Dependencies are deliberately left alone for now.
-if (( ${#installed_owned[@]} )); then
+if (( ${#removable_owned[@]} )); then
     echo
     echo "[IULinux] Removing profile-owned explicit packages..."
 
     LC_ALL=C apt-get remove -y --no-auto-remove \
-        "${installed_owned[@]}"
+        "${removable_owned[@]}"
 else
-    echo "[INFO] No profile-owned explicit packages remain installed."
+    echo "[INFO] No removable profile-owned explicit packages remain installed."
 fi
 
 record_removal_added_packages
@@ -241,6 +301,11 @@ safe_candidates=()
 
 for planned in "${autoremove_candidates[@]}"; do
     planned_base="$(package_id "${planned}")"
+
+    if package_required_by_other_profile "${planned}"; then
+        echo "[INFO] Dependency preserved; required by another profile: ${planned}"
+        continue
+    fi
 
     while IFS= read -r added_pkg; do
         [[ -n "${added_pkg}" ]] || continue
@@ -259,6 +324,10 @@ if (( ${#safe_candidates[@]} )); then
         LC_ALL=C apt-get -s remove --no-auto-remove \
             "${safe_candidates[@]}"
     )"
+
+    assert_simulation_preserves_other_profiles \
+        "${cleanup_sim}" \
+        "Dependency cleanup"
 
     while IFS= read -r planned; do
         [[ -n "${planned}" ]] || continue
@@ -414,6 +483,10 @@ if [[ -f "${architectures_added}" ]]; then
                     "${arch_installed[@]}"
             )"
 
+            assert_simulation_preserves_other_profiles \
+                "${teardown_sim}" \
+                "Foreign-architecture teardown"
+
             mapfile -t teardown_planned < <(
                 awk '/^Remv / {print $2}' <<<"${teardown_sim}"
             )
@@ -491,6 +564,11 @@ while IFS= read -r added_pkg; do
     [[ "${pkg_arch}" == "${native_arch}" || "${pkg_arch}" == "all" ]] ||
         continue
 
+    if package_required_by_other_profile "${added_pkg}"; then
+        echo "[INFO] Residual package preserved; required by another profile: ${added_pkg}"
+        continue
+    fi
+
     residual_candidates+=("${added_pkg}")
 done < "${added}"
 
@@ -499,6 +577,10 @@ if (( ${#residual_candidates[@]} )); then
         LC_ALL=C apt-get -s remove --no-auto-remove \
             "${residual_candidates[@]}"
     )"
+
+    assert_simulation_preserves_other_profiles \
+        "${residual_sim}" \
+        "Residual package cleanup"
 
     mapfile -t residual_planned < <(
         awk '/^Remv / {print $2}' <<<"${residual_sim}"
@@ -567,6 +649,12 @@ cleanup_removal_added_packages()
             )"
 
             [[ "${status}" == ii* ]] || continue
+
+            if package_required_by_other_profile "${pkg}"; then
+                echo "[INFO] Removal-added package preserved; required by another profile: ${pkg}"
+                continue
+            fi
+
             candidates+=("${pkg}")
         done < "${removal_added}"
 
@@ -580,6 +668,10 @@ cleanup_removal_added_packages()
             LC_ALL=C apt-get -s remove --no-auto-remove \
                 "${candidates[@]}"
         )"
+
+        assert_simulation_preserves_other_profiles \
+            "${simulation}" \
+            "Removal-added package cleanup"
 
         mapfile -t planned_packages < <(
             awk '/^Remv / {print $2}' <<<"${simulation}"

@@ -1,0 +1,4 @@
+# Ubuntu APT packages only; opt-in; no third-party repos.
+nmap
+wireshark
+tcpdump

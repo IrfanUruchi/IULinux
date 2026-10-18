@@ -1,0 +1,503 @@
+#!/usr/bin/python3
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+PACTL = os.environ.get(
+    "IULINUX_PACTL",
+    "/usr/bin/pactl",
+)
+
+
+def executable(path):
+    return (
+        Path(path).is_file()
+        and os.access(
+            path,
+            os.X_OK,
+        )
+    )
+
+
+def run(
+    command,
+    timeout=3.0,
+):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+        return (
+            result.returncode,
+            result.stdout.strip(),
+            result.stderr.strip(),
+        )
+
+    except Exception:
+        return (
+            -1,
+            "",
+            "",
+        )
+
+
+def pactl_json(
+    category,
+):
+    if not executable(
+        PACTL
+    ):
+        return []
+
+    rc, stdout, _stderr = run(
+        [
+            PACTL,
+            "--format=json",
+            "list",
+            category,
+        ]
+    )
+
+    if rc != 0:
+        return []
+
+    try:
+        data = json.loads(
+            stdout
+        )
+    except Exception:
+        return []
+
+    if not isinstance(
+        data,
+        list,
+    ):
+        return []
+
+    return data
+
+
+def info_map():
+    if not executable(
+        PACTL
+    ):
+        return {}
+
+    rc, stdout, _stderr = run(
+        [
+            PACTL,
+            "info",
+        ]
+    )
+
+    if rc != 0:
+        return {}
+
+    result = {}
+
+    for raw in stdout.splitlines():
+        if ":" not in raw:
+            continue
+
+        key, value = raw.split(
+            ":",
+            1,
+        )
+
+        result[
+            key.strip().lower()
+        ] = value.strip()
+
+    return result
+
+
+def default_name(
+    kind,
+    info,
+):
+    key = (
+        "default sink"
+        if kind == "sink"
+        else "default source"
+    )
+
+    value = info.get(
+        key,
+        "",
+    )
+
+    if value:
+        return value
+
+    command = (
+        "get-default-sink"
+        if kind == "sink"
+        else "get-default-source"
+    )
+
+    rc, stdout, _stderr = run(
+        [
+            PACTL,
+            command,
+        ]
+    )
+
+    if rc == 0:
+        return stdout.strip()
+
+    return ""
+
+
+def channel_percent(
+    channel,
+):
+    if not isinstance(
+        channel,
+        dict,
+    ):
+        return None
+
+    raw = channel.get(
+        "value_percent"
+    )
+
+    if raw is None:
+        raw = channel.get(
+            "percent"
+        )
+
+    if raw is None:
+        return None
+
+    try:
+        if isinstance(
+            raw,
+            str,
+        ):
+            raw = raw.strip().rstrip(
+                "%"
+            )
+
+        return float(
+            raw
+        )
+
+    except Exception:
+        return None
+
+
+def volume_percent(
+    item,
+):
+    volume = item.get(
+        "volume"
+    )
+
+    if isinstance(
+        volume,
+        dict,
+    ):
+        values = []
+
+        for channel in volume.values():
+            value = channel_percent(
+                channel
+            )
+
+            if value is not None:
+                values.append(
+                    value
+                )
+
+        if values:
+            return round(
+                sum(values)
+                / len(values),
+                1,
+            )
+
+    return None
+
+
+def property_value(
+    item,
+    *names,
+):
+    properties = item.get(
+        "properties",
+        {},
+    )
+
+    if not isinstance(
+        properties,
+        dict,
+    ):
+        properties = {}
+
+    for name in names:
+        value = properties.get(
+            name
+        )
+
+        if value not in {
+            None,
+            "",
+        }:
+            return str(
+                value
+            )
+
+    return ""
+
+
+def normalize_device(
+    item,
+    kind,
+    default_device,
+):
+    name = str(
+        item.get(
+            "name",
+            "",
+        )
+    )
+
+    description = (
+        item.get(
+            "description"
+        )
+        or property_value(
+            item,
+            "device.description",
+            "node.description",
+            "device.product.name",
+        )
+        or name
+        or (
+            "Audio output"
+            if kind == "sink"
+            else "Audio input"
+        )
+    )
+
+    active_port = item.get(
+        "active_port"
+    )
+
+    if isinstance(
+        active_port,
+        dict,
+    ):
+        port_name = (
+            active_port.get(
+                "description"
+            )
+            or active_port.get(
+                "name"
+            )
+            or ""
+        )
+    else:
+        port_name = (
+            str(active_port)
+            if active_port
+            else ""
+        )
+
+    state = str(
+        item.get(
+            "state",
+            "",
+        )
+    )
+
+    return {
+        "name":
+            name,
+        "description":
+            str(
+                description
+            ),
+        "kind":
+            kind,
+        "default":
+            bool(
+                name
+                and name
+                == default_device
+            ),
+        "muted":
+            bool(
+                item.get(
+                    "mute",
+                    False,
+                )
+            ),
+        "volume_percent":
+            volume_percent(
+                item
+            ),
+        "state":
+            state,
+        "port":
+            port_name,
+        "driver":
+            str(
+                item.get(
+                    "driver",
+                    "",
+                )
+            ),
+    }
+
+
+def build_report():
+    info = info_map()
+
+    server_name = info.get(
+        "server name",
+        "",
+    )
+
+    default_sink = default_name(
+        "sink",
+        info,
+    )
+
+    default_source = default_name(
+        "source",
+        info,
+    )
+
+    sinks = [
+        normalize_device(
+            item,
+            "sink",
+            default_sink,
+        )
+        for item in pactl_json(
+            "sinks"
+        )
+        if isinstance(
+            item,
+            dict,
+        )
+    ]
+
+    sources = [
+        normalize_device(
+            item,
+            "source",
+            default_source,
+        )
+        for item in pactl_json(
+            "sources"
+        )
+        if isinstance(
+            item,
+            dict,
+        )
+    ]
+
+    selected_sink = next(
+        (
+            item
+            for item in sinks
+            if item[
+                "default"
+            ]
+        ),
+        sinks[0]
+        if sinks
+        else None,
+    )
+
+    selected_source = next(
+        (
+            item
+            for item in sources
+            if item[
+                "default"
+            ]
+        ),
+        sources[0]
+        if sources
+        else None,
+    )
+
+    available = bool(
+        info
+        or sinks
+        or sources
+    )
+
+    provider = "Unavailable"
+
+    lowered = server_name.lower()
+
+    if "pipewire" in lowered:
+        provider = "PipeWire"
+
+    elif server_name:
+        provider = server_name
+
+    elif available:
+        provider = "Audio service"
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "available":
+            available,
+        "provider":
+            provider,
+        "server_name":
+            server_name,
+        "default_sink_name":
+            default_sink,
+        "default_source_name":
+            default_source,
+        "output_count":
+            len(
+                sinks
+            ),
+        "input_count":
+            len(
+                sources
+            ),
+        "default_output":
+            selected_sink,
+        "default_input":
+            selected_source,
+        "outputs":
+            sinks,
+        "inputs":
+            sources,
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            sort_keys=True,
+        )
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

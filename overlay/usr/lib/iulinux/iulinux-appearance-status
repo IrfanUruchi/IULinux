@@ -1,0 +1,300 @@
+#!/usr/bin/python3
+
+import configparser
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+KREADCONFIG = os.environ.get(
+    "IULINUX_KREADCONFIG6",
+    "/usr/bin/kreadconfig6",
+)
+
+XDG_CONFIG_DIR = Path(
+    os.environ.get(
+        "IULINUX_XDG_CONFIG_DIR",
+        "/etc/xdg",
+    )
+)
+
+WALLPAPER_ROOT = Path(
+    os.environ.get(
+        "IULINUX_WALLPAPER_ROOT",
+        "/usr/share/wallpapers",
+    )
+)
+
+LOOK_AND_FEEL_ROOT = Path(
+    os.environ.get(
+        "IULINUX_LOOK_AND_FEEL_ROOT",
+        "/usr/share/plasma/look-and-feel",
+    )
+)
+
+
+def executable(path):
+    return (
+        Path(path).is_file()
+        and os.access(
+            path,
+            os.X_OK,
+        )
+    )
+
+
+def run(
+    command,
+    timeout=2.0,
+):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+        return (
+            result.returncode,
+            result.stdout.strip(),
+        )
+
+    except Exception:
+        return (
+            -1,
+            "",
+        )
+
+
+def read_ini_value(
+    filename,
+    group,
+    key,
+):
+    path = (
+        XDG_CONFIG_DIR
+        / filename
+    )
+
+    if not path.is_file():
+        return ""
+
+    parser = configparser.ConfigParser(
+        interpolation=None,
+        strict=False,
+    )
+
+    parser.optionxform = str
+
+    try:
+        parser.read(
+            path,
+            encoding="utf-8",
+        )
+    except Exception:
+        return ""
+
+    if not parser.has_section(
+        group
+    ):
+        return ""
+
+    try:
+        return parser.get(
+            group,
+            key,
+            fallback="",
+        ).strip()
+    except Exception:
+        return ""
+
+
+def read_config(
+    filename,
+    group,
+    key,
+):
+    if executable(
+        KREADCONFIG
+    ):
+        rc, value = run(
+            [
+                KREADCONFIG,
+                "--file",
+                filename,
+                "--group",
+                group,
+                "--key",
+                key,
+            ]
+        )
+
+        if (
+            rc == 0
+            and value
+        ):
+            return value
+
+    return read_ini_value(
+        filename,
+        group,
+        key,
+    )
+
+
+def wallpaper_available():
+    metadata = (
+        WALLPAPER_ROOT
+        / "IULinux"
+        / "metadata.json"
+    )
+
+    return metadata.is_file()
+
+
+def look_and_feel_available(
+    package_id,
+):
+    if not package_id:
+        return False
+
+    return (
+        LOOK_AND_FEEL_ROOT
+        / package_id
+    ).is_dir()
+
+
+def build_report():
+    color_scheme = read_config(
+        "kdeglobals",
+        "General",
+        "ColorScheme",
+    )
+
+    widget_style = read_config(
+        "kdeglobals",
+        "General",
+        "widgetStyle",
+    )
+
+    icon_theme = read_config(
+        "kdeglobals",
+        "Icons",
+        "Theme",
+    )
+
+    look_and_feel = read_config(
+        "kdeglobals",
+        "KDE",
+        "LookAndFeelPackage",
+    )
+
+    cursor_theme = read_config(
+        "kcminputrc",
+        "Mouse",
+        "cursorTheme",
+    )
+
+    plasma_theme = read_config(
+        "plasmarc",
+        "Theme",
+        "name",
+    )
+
+    font = read_config(
+        "kdeglobals",
+        "General",
+        "font",
+    )
+
+    menu_font = read_config(
+        "kdeglobals",
+        "General",
+        "menuFont",
+    )
+
+    toolbar_font = read_config(
+        "kdeglobals",
+        "General",
+        "toolBarFont",
+    )
+
+    smallest_font = read_config(
+        "kdeglobals",
+        "General",
+        "smallestReadableFont",
+    )
+
+    available = any(
+        (
+            color_scheme,
+            widget_style,
+            icon_theme,
+            look_and_feel,
+            cursor_theme,
+            plasma_theme,
+            font,
+        )
+    )
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "available":
+            available,
+        "provider":
+            "KDE Plasma"
+            if available
+            else "Unavailable",
+        "look_and_feel":
+            look_and_feel,
+        "look_and_feel_available":
+            look_and_feel_available(
+                look_and_feel
+            ),
+        "iulinux_theme":
+            look_and_feel
+            == "com.iulinux.desktop",
+        "color_scheme":
+            color_scheme,
+        "widget_style":
+            widget_style,
+        "icon_theme":
+            icon_theme,
+        "cursor_theme":
+            cursor_theme,
+        "plasma_theme":
+            plasma_theme,
+        "font":
+            font,
+        "menu_font":
+            menu_font,
+        "toolbar_font":
+            toolbar_font,
+        "smallest_readable_font":
+            smallest_font,
+        "iulinux_wallpaper_available":
+            wallpaper_available(),
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            sort_keys=True,
+        )
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

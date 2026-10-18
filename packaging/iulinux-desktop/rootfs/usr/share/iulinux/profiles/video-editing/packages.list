@@ -3,14 +3,5 @@
 # Editing
 kdenlive
 
-# Media processing
-ffmpeg
-
-# Media inspection
-mediainfo
-
-# Effects
+# Video effects
 frei0r-plugins
-
-# Transcoding
-handbrake

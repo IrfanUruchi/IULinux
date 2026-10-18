@@ -2,6 +2,7 @@ import QtQuick
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
+import "pages" as Pages
 
 Kirigami.ApplicationWindow {
     id: root
@@ -13,7 +14,35 @@ Kirigami.ApplicationWindow {
 
     title: "IULinux Settings"
 
-    property int currentPage: 0
+    property int currentPage: iulinuxInitialPage
+
+    readonly property real pagePadding:
+        Kirigami.Units.gridUnit * 1.5
+
+    function formatMinutes(value) {
+        if (value < 0) {
+            return "Unavailable"
+        }
+
+        const hours = Math.floor(value / 60)
+        const minutes = value % 60
+
+        if (hours === 0) {
+            return minutes + " min"
+        }
+
+        if (minutes === 0) {
+            return hours + " h"
+        }
+
+        return hours + " h " + minutes + " min"
+    }
+
+    function formatWh(value) {
+        return value >= 0
+            ? value.toFixed(1) + " Wh"
+            : "Unavailable"
+    }
 
     readonly property var sections: [
         ["Overview", "computer"],
@@ -29,6 +58,29 @@ Kirigami.ApplicationWindow {
         ["Developer & Profiles", "applications-development"],
         ["Security", "security-high"],
         ["About", "help-about"]
+    ]
+
+    readonly property var navigationItems: [
+        ["header", "SYSTEM", -1, ""],
+        ["page", "Overview", 0, "computer"],
+        ["page", "Performance & Graphics", 1, "speedometer"],
+        ["page", "Display", 2, "video-display"],
+        ["page", "Power & Battery", 3, "battery"],
+
+        ["header", "CONNECTIONS & DEVICES", -1, ""],
+        ["page", "Network & Bluetooth", 4, "network-wireless"],
+        ["page", "Audio", 5, "audio-volume-high"],
+        ["page", "Input", 7, "input-keyboard"],
+
+        ["header", "WORKSPACE", -1, ""],
+        ["page", "Appearance & Desktop", 6, "preferences-desktop-theme"],
+        ["page", "Storage", 8, "drive-harddisk"],
+        ["page", "Apps & Updates", 9, "system-software-update"],
+
+        ["header", "IULINUX", -1, ""],
+        ["page", "Developer & Profiles", 10, "applications-development"],
+        ["page", "Security", 11, "security-high"],
+        ["page", "About", 12, "help-about"]
     ]
 
     Connections {
@@ -157,22 +209,75 @@ Kirigami.ApplicationWindow {
                     clip: true
                     spacing: 2
 
-                    model: root.sections
+                    model: root.navigationItems
 
-                    delegate: Controls.ItemDelegate {
+                    delegate: Item {
                         required property var modelData
                         required property int index
 
                         width: ListView.view.width
 
-                        text: modelData[0]
-                        icon.name: modelData[1]
+                        height:
+                            modelData[0] === "header"
+                            ? Kirigami.Units.gridUnit * 1.8
+                            : Math.max(
+                                pageDelegate.implicitHeight,
+                                Kirigami.Units.gridUnit * 2.35
+                            )
 
-                        highlighted:
-                            root.currentPage === index
+                        Controls.Label {
+                            visible:
+                                modelData[0] === "header"
 
-                        onClicked:
-                            root.currentPage = index
+                            anchors.left:
+                                parent.left
+
+                            anchors.right:
+                                parent.right
+
+                            anchors.bottom:
+                                parent.bottom
+
+                            leftPadding:
+                                Kirigami.Units.smallSpacing
+
+                            bottomPadding:
+                                Kirigami.Units.smallSpacing
+
+                            text:
+                                modelData[1]
+
+                            font.capitalization:
+                                Font.AllUppercase
+
+                            font.weight:
+                                Font.DemiBold
+
+                            opacity: 0.42
+                        }
+
+                        Controls.ItemDelegate {
+                            id: pageDelegate
+
+                            visible:
+                                modelData[0] === "page"
+
+                            anchors.fill: parent
+
+                            text:
+                                modelData[1]
+
+                            icon.name:
+                                modelData[3]
+
+                            highlighted:
+                                root.currentPage
+                                === modelData[2]
+
+                            onClicked:
+                                root.currentPage
+                                = modelData[2]
+                        }
                     }
                 }
             }
@@ -191,607 +296,129 @@ Kirigami.ApplicationWindow {
 
             currentIndex: root.currentPage
 
-            Item {
-                Flickable {
-                    anchors.fill: parent
-                    contentHeight: overview.height
-                    clip: true
+            Pages.OverviewPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                    ColumnLayout {
-                        id: overview
-
-                        width: parent.width
-                        spacing: Kirigami.Units.largeSpacing
-
-                        anchors.margins:
-                            Kirigami.Units.gridUnit * 2
-
-                        Kirigami.Heading {
-                            text: "Overview"
-                            level: 1
-                        }
-
-                        Controls.Label {
-                            text:
-                                "Your IULinux workstation at a glance."
-                            opacity: 0.7
-                        }
-
-                        Kirigami.Card {
-                            Layout.fillWidth: true
-
-                            contentItem: GridLayout {
-                                columns: 2
-                                rowSpacing:
-                                    Kirigami.Units.largeSpacing
-                                columnSpacing:
-                                    Kirigami.Units.gridUnit * 2
-
-                                Controls.Label {
-                                    text: "System"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.iulinuxVersion
-                                }
-
-                                Controls.Label {
-                                    text: "Hostname"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.hostname
-                                }
-
-                                Controls.Label {
-                                    text: "Kernel"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.kernel
-                                }
-
-                                Controls.Label {
-                                    text: "Architecture"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.architecture
-                                }
-                            }
-                        }
-
-                        Kirigami.Card {
-                            Layout.fillWidth: true
-
-                            contentItem: RowLayout {
-                                spacing:
-                                    Kirigami.Units.gridUnit * 2
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-
-                                    Controls.Label {
-                                        text: "CPU"
-                                        opacity: 0.65
-                                    }
-
-                                    Kirigami.Heading {
-                                        text:
-                                            systemBackend.cpuPercent >= 0
-                                            ? systemBackend.cpuPercent + "%"
-                                            : "—"
-
-                                        level: 2
-                                    }
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-
-                                    Controls.Label {
-                                        text: "Memory"
-                                        opacity: 0.65
-                                    }
-
-                                    Kirigami.Heading {
-                                        text:
-                                            systemBackend.ramUsedGiB >= 0
-                                            ? systemBackend.ramUsedGiB.toFixed(1) + " GiB"
-                                            : "—"
-
-                                        level: 2
-                                    }
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-
-                                    Controls.Label {
-                                        text: "Graphics"
-                                        opacity: 0.65
-                                    }
-
-                                    Kirigami.Heading {
-                                        text:
-                                            systemBackend.gpuText
-                                        level: 2
-                                    }
-                                }
-
-                                ColumnLayout {
-                                    Layout.fillWidth: true
-
-                                    Controls.Label {
-                                        text: "Power"
-                                        opacity: 0.65
-                                    }
-
-                                    Kirigami.Heading {
-                                        text:
-                                            systemBackend.powerMode
-                                        level: 2
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
             }
 
-            Item {
-                Flickable {
-                    anchors.fill: parent
-                    contentHeight: performance.height
-                    clip: true
-
-                    ColumnLayout {
-                        id: performance
-
-                        width: parent.width
-
-                        anchors.margins:
-                            Kirigami.Units.gridUnit * 2
-
-                        spacing:
-                            Kirigami.Units.largeSpacing
-
-                        Kirigami.Heading {
-                            text: "Performance & Graphics"
-                            level: 1
-                        }
-
-                        Controls.Label {
-                            text:
-                                "Performance, graphics and hardware power controls in one place."
-
-                            opacity: 0.7
-                        }
-
-                        Kirigami.Card {
-                            Layout.fillWidth: true
-
-                            contentItem: GridLayout {
-                                columns: 2
-                                rowSpacing:
-                                    Kirigami.Units.largeSpacing
-
-                                Controls.Label {
-                                    text: "CPU usage"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.cpuPercent >= 0
-                                        ? systemBackend.cpuPercent + "%"
-                                        : "Unavailable"
-                                }
-
-                                Controls.Label {
-                                    text: "Memory"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.ramUsedGiB >= 0
-                                        ? systemBackend.ramUsedGiB.toFixed(1)
-                                          + " GiB · "
-                                          + systemBackend.ramPercent
-                                          + "%"
-                                        : "Unavailable"
-                                }
-
-                                Controls.Label {
-                                    text: "Graphics"
-                                    opacity: 0.65
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        systemBackend.gpuText
-                                }
-                            }
-                        }
-
-                        Kirigami.Card {
-                            Layout.fillWidth: true
-
-                            contentItem: ColumnLayout {
-                                spacing:
-                                    Kirigami.Units.largeSpacing
-
-                                Kirigami.Heading {
-                                    text: "Power Mode"
-                                    level: 3
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        "Choose how aggressively the system balances performance and energy use."
-
-                                    wrapMode: Text.WordWrap
-                                    Layout.fillWidth: true
-                                    opacity: 0.7
-                                }
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-
-                                    Controls.Button {
-                                        Layout.fillWidth: true
-                                        text: "Saver"
-                                        checkable: true
-                                        enabled: systemBackend.supportsSaver
-
-                                        checked:
-                                            systemBackend.powerMode === "Saver"
-
-                                        onClicked:
-                                            systemBackend.setPowerMode(
-                                                "Saver"
-                                            )
-                                    }
-
-                                    Controls.Button {
-                                        Layout.fillWidth: true
-                                        text: "Balanced"
-                                        checkable: true
-                                        enabled: systemBackend.supportsBalanced
-
-                                        checked:
-                                            systemBackend.powerMode === "Balanced"
-
-                                        onClicked:
-                                            systemBackend.setPowerMode(
-                                                "Balanced"
-                                            )
-                                    }
-
-                                    Controls.Button {
-                                        Layout.fillWidth: true
-                                        text: "Performance"
-                                        checkable: true
-                                        enabled: systemBackend.supportsPerformance
-
-                                        checked:
-                                            systemBackend.powerMode === "Performance"
-
-                                        onClicked:
-                                            systemBackend.setPowerMode(
-                                                "Performance"
-                                            )
-                                    }
-                                }
-
-                                Controls.Label {
-                                    visible:
-                                        systemBackend.actionError.length > 0
-
-                                    text:
-                                        systemBackend.actionError
-
-                                    color:
-                                        Kirigami.Theme.negativeTextColor
-
-                                    wrapMode: Text.WordWrap
-                                    Layout.fillWidth: true
-                                }
-                            }
-                        }
-
-                        Kirigami.Card {
-                            Layout.fillWidth: true
-
-                            contentItem: ColumnLayout {
-                                spacing:
-                                    Kirigami.Units.largeSpacing
-
-                                Kirigami.Heading {
-                                    text: "Graphics Mode"
-                                    level: 3
-                                }
-
-                                GridLayout {
-                                    Layout.fillWidth: true
-                                    columns: 2
-
-                                    rowSpacing:
-                                        Kirigami.Units.smallSpacing
-
-                                    columnSpacing:
-                                        Kirigami.Units.gridUnit * 2
-
-                                    Controls.Label {
-                                        text: "Current mode"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        text: systemBackend.graphicsMode
-                                    }
-
-                                    Controls.Label {
-                                        text: "Configured mode"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        text:
-                                            systemBackend.graphicsConfiguredMode
-                                    }
-
-                                    Controls.Label {
-                                        visible:
-                                            systemBackend.graphicsTransitionPending
-                                        text: "Requested mode"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        visible:
-                                            systemBackend.graphicsTransitionPending
-                                        text:
-                                            systemBackend.graphicsRequestedMode
-                                    }
-
-                                    Controls.Label {
-                                        text: "Detected GPUs"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        Layout.fillWidth: true
-                                        text: systemBackend.graphicsDevices
-                                        wrapMode: Text.WordWrap
-                                    }
-
-                                    Controls.Label {
-                                        text: "Detection backend"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        text: systemBackend.graphicsProvider
-                                    }
-
-                                    Controls.Label {
-                                        text: "Render offload"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        text:
-                                            systemBackend.graphicsOffloadAvailable
-                                            ? "Available"
-                                            : "Unavailable"
-                                    }
-
-                                    Controls.Label {
-                                        text: "Mode switching"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        Layout.fillWidth: true
-                                        text:
-                                            systemBackend.graphicsSwitchProvider.length > 0
-                                            ? systemBackend.graphicsSwitchProvider
-                                            : "No verified provider"
-                                        wrapMode: Text.WordWrap
-                                    }
-
-                                    Controls.Label {
-                                        text: "Reboot required"
-                                        opacity: 0.65
-                                    }
-
-                                    Controls.Label {
-                                        text:
-                                            systemBackend.graphicsRebootRequired
-                                            ? "Yes"
-                                            : "No"
-                                    }
-                                }
-
-                                RowLayout {
-                                    Layout.fillWidth: true
-
-                                    Controls.Button {
-                                        Layout.fillWidth: true
-                                        text: "Integrated"
-                                        checkable: true
-
-                                        checked:
-                                            systemBackend.graphicsMode
-                                            === "Integrated"
-
-                                        enabled:
-                                            systemBackend.supportsIntegratedGraphics
-
-                                        onClicked:
-                                            systemBackend.setGraphicsMode(
-                                                "Integrated"
-                                            )
-                                    }
-
-                                    Controls.Button {
-                                        Layout.fillWidth: true
-                                        text: "Hybrid"
-                                        checkable: true
-
-                                        checked:
-                                            systemBackend.graphicsMode
-                                            === "Hybrid"
-
-                                        enabled:
-                                            systemBackend.supportsHybridGraphics
-
-                                        onClicked:
-                                            systemBackend.setGraphicsMode(
-                                                "Hybrid"
-                                            )
-                                    }
-
-                                    Controls.Button {
-                                        Layout.fillWidth: true
-                                        text: "Discrete"
-                                        checkable: true
-
-                                        checked:
-                                            systemBackend.graphicsMode
-                                            === "Discrete"
-
-                                        enabled:
-                                            systemBackend.supportsDiscreteGraphics
-
-                                        onClicked:
-                                            systemBackend.setGraphicsMode(
-                                                "Discrete"
-                                            )
-                                    }
-                                }
-
-                                Controls.Label {
-                                    Layout.fillWidth: true
-                                    visible:
-                                        systemBackend.graphicsTransitionPending
-                                    text:
-                                        systemBackend.graphicsTransitionStatus
-                                    wrapMode: Text.WordWrap
-                                    opacity: 0.8
-                                }
-
-                                Controls.Label {
-                                    Layout.fillWidth: true
-
-                                    visible:
-                                        !systemBackend.supportsIntegratedGraphics
-                                        && !systemBackend.supportsHybridGraphics
-                                        && !systemBackend.supportsDiscreteGraphics
-
-                                    text:
-                                        "System-wide switching stays locked until IULinux detects a verified safe hardware provider."
-
-                                    wrapMode: Text.WordWrap
-                                    opacity: 0.7
-                                }
-                            }
-                        }
-
-                        Kirigami.Card {
-                            Layout.fillWidth: true
-
-                            contentItem: ColumnLayout {
-                                Kirigami.Heading {
-                                    text: "GPU Power"
-                                    level: 3
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        "Managed by the hardware backend"
-
-                                    opacity: 0.7
-                                }
-
-                                Controls.Label {
-                                    text:
-                                        "Power-limit and TGP controls will only be exposed on hardware where the vendor or kernel interface has been verified."
-
-                                    wrapMode: Text.WordWrap
-                                    Layout.fillWidth: true
-                                    opacity: 0.7
-                                }
-                            }
-                        }
-                    }
-                }
+            Pages.PerformancePage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+
+                onOpenPowerBatteryRequested:
+                    root.currentPage = 3
             }
 
-            Repeater {
-                model: root.sections.length - 2
+            Pages.DisplayPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                Item {
-                    ColumnLayout {
-                        anchors.centerIn: parent
-                        width:
-                            Math.min(
-                                parent.width - 80,
-                                520
-                            )
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
 
-                        spacing:
-                            Kirigami.Units.largeSpacing
+            Pages.PowerBatteryPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                        Kirigami.Icon {
-                            Layout.alignment:
-                                Qt.AlignHCenter
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
 
-                            source:
-                                root.sections[index + 2][1]
+            Pages.NetworkBluetoothPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                            implicitWidth:
-                                Kirigami.Units.iconSizes.huge
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
 
-                            implicitHeight:
-                                Kirigami.Units.iconSizes.huge
-                        }
+            Pages.AudioPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                        Kirigami.Heading {
-                            Layout.alignment:
-                                Qt.AlignHCenter
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
 
-                            text:
-                                root.sections[index + 2][0]
+            Pages.AppearanceDesktopPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                            level: 2
-                        }
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
 
-                        Controls.Label {
-                            Layout.fillWidth: true
-                            horizontalAlignment:
-                                Text.AlignHCenter
+            Pages.InputPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                            wrapMode:
-                                Text.WordWrap
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
 
-                            text:
-                                "This section is part of the IULinux Settings roadmap and will gain curated controls in upcoming Alpha updates."
+            Pages.StoragePage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
 
-                            opacity: 0.7
-                        }
-                    }
-                }
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
+
+            Pages.AppsUpdatesPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                backend: systemBackend
+                pagePadding: root.pagePadding
+                windowWidth: root.width
+            }
+
+            Pages.ProfilesPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                backend:
+                    systemBackend
+
+                pagePadding:
+                    root.pagePadding
+            }
+
+            Pages.SecurityPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                pagePadding: root.pagePadding
+
+                onOpenAppsUpdatesRequested:
+                    root.currentPage = 9
+            }
+
+            Pages.AboutPage {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+
+                backend:
+                    systemBackend
+
+                pagePadding:
+                    root.pagePadding
             }
         }
     }

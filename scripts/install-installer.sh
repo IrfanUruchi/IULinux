@@ -5,11 +5,22 @@ trap 'echo "[IULinux] ERROR: Installer framework installation failed at line ${L
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOTFS_DIR="${PROJECT_ROOT}/build/rootfs"
-CHROOT_RUN="${PROJECT_ROOT}/scripts/chroot-run.sh"
+CHROOT_RUN="${PROJECT_ROOT}/scripts/chroot-run-efi-isolated.sh"
 PACKAGE_LIST="${PROJECT_ROOT}/packages/installer.list"
+SIGNED_LIST="${PROJECT_ROOT}/packages/installer-secureboot.list"
 
 [[ -d "${ROOTFS_DIR}" ]] || {
     echo "[IULinux] Rootfs missing." >&2
+    exit 1
+}
+
+[[ -f "${SIGNED_LIST}" ]] || {
+    echo "[IULinux] Signed installer package list missing." >&2
+    exit 1
+}
+
+[[ -x "${CHROOT_RUN}" ]] || {
+    echo "[IULinux] Isolated installer chroot runner missing or not executable." >&2
     exit 1
 }
 
@@ -22,7 +33,7 @@ mapfile -t PACKAGES < <(
     sed \
         -e 's/#.*//' \
         -e '/^[[:space:]]*$/d' \
-        "${PACKAGE_LIST}"
+        "${PACKAGE_LIST}" "${SIGNED_LIST}"
 )
 
 ((${#PACKAGES[@]} > 0)) || {
@@ -59,7 +70,7 @@ for package in "${PACKAGES[@]}"; do
 done
 
 echo
-echo "[IULinux] Installing Calamares framework..."
+echo "[IULinux] Installing Calamares and Ubuntu signed boot packages in isolated chroot..."
 
 "${CHROOT_RUN}" \
     /usr/bin/env \
@@ -68,6 +79,32 @@ echo "[IULinux] Installing Calamares framework..."
         -y \
         --no-install-recommends \
         "${PACKAGES[@]}"
+
+echo
+echo "[IULinux] Verifying installed signed boot packages..."
+for package in shim-signed grub-efi-amd64-signed grub-efi-amd64; do
+    installed="$("${CHROOT_RUN}" dpkg-query -W -f='${db:Status-Abbrev}' "$package")"
+    if [[ "$installed" != "ii " ]]; then
+        echo "[FAIL] $package is not configured: $installed" >&2
+        exit 1
+    fi
+    echo "[PASS] $package installed"
+done
+
+echo
+# Verify signatures in Ubuntu-provided EFI binaries, not just dpkg status.
+# This checks the package payload; the installed ESP is validated after a
+# disposable Calamares installation (the build has no EFI target disk).
+for signed_efi in \
+    /usr/lib/shim/shimx64.efi.signed.latest \
+    /usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed; do
+    if ! "${CHROOT_RUN}" /usr/bin/sbverify --list "$signed_efi" \
+        | grep -Eq '^signature [0-9]+'; then
+        echo "[FAIL] Missing valid signature table: $signed_efi" >&2
+        exit 1
+    fi
+    echo "[PASS] Signature table present: $signed_efi"
+done
 
 echo
 echo "[IULinux] Removing generic Calamares launcher..."

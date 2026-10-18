@@ -1,0 +1,285 @@
+#!/usr/bin/python3
+
+import json
+import os
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+INPUT_ROOT = Path(
+    os.environ.get(
+        "IULINUX_INPUT_ROOT",
+        "/sys/class/input",
+    )
+)
+
+KEYBOARD_CONFIG = Path(
+    os.environ.get(
+        "IULINUX_KEYBOARD_CONFIG",
+        "/etc/default/keyboard",
+    )
+)
+
+
+def read_text(path):
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return ""
+
+
+def parse_shell_assignments(path):
+    result = {}
+
+    if not path.is_file():
+        return result
+
+    try:
+        lines = path.read_text(
+            encoding="utf-8"
+        ).splitlines()
+    except Exception:
+        return result
+
+    for raw in lines:
+        line = raw.strip()
+
+        if (
+            not line
+            or line.startswith("#")
+            or "=" not in line
+        ):
+            continue
+
+        key, value = line.split(
+            "=",
+            1,
+        )
+
+        value = value.strip()
+
+        if (
+            len(value) >= 2
+            and value[0] == value[-1]
+            and value[0] in {
+                '"',
+                "'",
+            }
+        ):
+            value = value[1:-1]
+
+        result[
+            key.strip()
+        ] = value
+
+    return result
+
+
+def classify_device(name):
+    lowered = name.lower()
+
+    if "touchpad" in lowered:
+        return "touchpad"
+
+    if (
+        "touchscreen" in lowered
+        or "touch screen" in lowered
+    ):
+        return "touchscreen"
+
+    if (
+        "tablet" in lowered
+        or "stylus" in lowered
+        or "pen " in lowered
+    ):
+        return "tablet"
+
+    if (
+        "keyboard" in lowered
+        or "kbd" in lowered
+    ):
+        return "keyboard"
+
+    if (
+        "mouse" in lowered
+        or "trackball" in lowered
+    ):
+        return "mouse"
+
+    return "other"
+
+
+def inspect_devices():
+    devices = []
+
+    if not INPUT_ROOT.is_dir():
+        return devices
+
+    try:
+        entries = sorted(
+            INPUT_ROOT.glob(
+                "event*"
+            )
+        )
+    except Exception:
+        return devices
+
+    for entry in entries:
+        name = read_text(
+            entry
+            / "device"
+            / "name"
+        )
+
+        if not name:
+            continue
+
+        device_type = classify_device(
+            name
+        )
+
+        devices.append(
+            {
+                "event":
+                    entry.name,
+                "name":
+                    name,
+                "type":
+                    device_type,
+                "physical":
+                    read_text(
+                        entry
+                        / "device"
+                        / "phys"
+                    ),
+            }
+        )
+
+    return devices
+
+
+def keyboard_state():
+    config = parse_shell_assignments(
+        KEYBOARD_CONFIG
+    )
+
+    layout = config.get(
+        "XKBLAYOUT",
+        "",
+    )
+
+    model = config.get(
+        "XKBMODEL",
+        "",
+    )
+
+    variant = config.get(
+        "XKBVARIANT",
+        "",
+    )
+
+    options = config.get(
+        "XKBOPTIONS",
+        "",
+    )
+
+    return {
+        "layout":
+            layout,
+        "model":
+            model,
+        "variant":
+            variant,
+        "options":
+            options,
+    }
+
+
+def build_report():
+    devices = inspect_devices()
+
+    counts = {
+        "keyboard":
+            0,
+        "mouse":
+            0,
+        "touchpad":
+            0,
+        "touchscreen":
+            0,
+        "tablet":
+            0,
+        "other":
+            0,
+    }
+
+    for item in devices:
+        device_type = item[
+            "type"
+        ]
+
+        counts[
+            device_type
+        ] = counts.get(
+            device_type,
+            0,
+        ) + 1
+
+    keyboard = keyboard_state()
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "provider":
+            "Linux input",
+        "device_count":
+            len(
+                devices
+            ),
+        "keyboard_count":
+            counts[
+                "keyboard"
+            ],
+        "mouse_count":
+            counts[
+                "mouse"
+            ],
+        "touchpad_count":
+            counts[
+                "touchpad"
+            ],
+        "touchscreen_count":
+            counts[
+                "touchscreen"
+            ],
+        "tablet_count":
+            counts[
+                "tablet"
+            ],
+        "other_count":
+            counts[
+                "other"
+            ],
+        "keyboard":
+            keyboard,
+        "devices":
+            devices,
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            sort_keys=True,
+        )
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

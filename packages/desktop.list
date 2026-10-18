@@ -17,7 +17,6 @@ fonts-noto-core
 kinfocenter
 ptyxis
 resources
-btop
 qml6-module-org-kde-plasma-plasma5support
 python3-minimal
 kwin-wayland
@@ -77,3 +76,5 @@ xdg-terminal-exec
 cifs-utils
 kde-spectacle
 pulseaudio-utils
+
+gir1.2-appstream-1.0

@@ -1,0 +1,602 @@
+#!/usr/bin/python3
+
+import json
+import os
+import re
+import subprocess
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+APPSTREAMCLI = os.environ.get(
+    "IULINUX_APPSTREAMCLI",
+    "/usr/bin/appstreamcli",
+)
+
+APT_CACHE = os.environ.get(
+    "IULINUX_APT_CACHE",
+    "/usr/bin/apt-cache",
+)
+
+APT = os.environ.get(
+    "IULINUX_APT",
+    "/usr/bin/apt",
+)
+
+DPKG_QUERY = os.environ.get(
+    "IULINUX_DPKG_QUERY",
+    "/usr/bin/dpkg-query",
+)
+
+DISCOVER = os.environ.get(
+    "IULINUX_DISCOVER",
+    "/usr/bin/plasma-discover",
+)
+
+FWUPDMGR = os.environ.get(
+    "IULINUX_FWUPDMGR",
+    "/usr/bin/fwupdmgr",
+)
+
+REBOOT_REQUIRED = Path(
+    os.environ.get(
+        "IULINUX_REBOOT_REQUIRED",
+        "/var/run/reboot-required",
+    )
+)
+
+
+CURATED = [
+    {
+        "package": "krita",
+        "query": "krita",
+        "category": "Graphics",
+        "category_label": "Creativity",
+        "category_icon": "applications-graphics",
+    },
+    {
+        "package": "blender",
+        "query": "blender",
+        "category": "Graphics",
+        "category_label": "3D & Creation",
+        "category_icon": "applications-graphics",
+    },
+    {
+        "package": "inkscape",
+        "query": "inkscape",
+        "category": "Graphics",
+        "category_label": "Graphics",
+        "category_icon": "applications-graphics",
+    },
+    {
+        "package": "gimp",
+        "query": "gimp",
+        "category": "Graphics",
+        "category_label": "Graphics",
+        "category_icon": "applications-graphics",
+    },
+    {
+        "package": "kdenlive",
+        "query": "kdenlive",
+        "category": "AudioVideo",
+        "category_label": "Video",
+        "category_icon": "applications-multimedia",
+    },
+    {
+        "package": "audacity",
+        "query": "audacity",
+        "category": "AudioVideo",
+        "category_label": "Audio",
+        "category_icon": "applications-multimedia",
+    },
+    {
+        "package": "libreoffice-writer",
+        "query": "libreoffice writer",
+        "category": "Office",
+        "category_label": "Office",
+        "category_icon": "applications-office",
+    },
+    {
+        "package": "vlc",
+        "query": "vlc",
+        "category": "AudioVideo",
+        "category_label": "Media",
+        "category_icon": "applications-multimedia",
+    },
+    {
+        "package": "obs-studio",
+        "query": "obs studio",
+        "category": "AudioVideo",
+        "category_label": "Recording",
+        "category_icon": "applications-multimedia",
+    },
+    {
+        "package": "handbrake",
+        "query": "handbrake",
+        "category": "AudioVideo",
+        "category_label": "Video",
+        "category_icon": "applications-multimedia",
+    },
+]
+
+
+def executable(path):
+    return (
+        Path(path).is_file()
+        and os.access(
+            path,
+            os.X_OK,
+        )
+    )
+
+
+def run(
+    command,
+    timeout=6.0,
+):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+        return (
+            result.returncode,
+            result.stdout.strip(),
+            result.stderr.strip(),
+        )
+
+    except Exception:
+        return (
+            -1,
+            "",
+            "",
+        )
+
+
+def appstream_component_count():
+    if not executable(
+        APPSTREAMCLI
+    ):
+        return 0
+
+    rc, output, _error = run(
+        [
+            APPSTREAMCLI,
+            "status",
+        ]
+    )
+
+    if rc != 0:
+        return 0
+
+    match = re.search(
+        r"We have information on\s+([0-9]+)\s+software components",
+        output,
+        flags=re.IGNORECASE,
+    )
+
+    if not match:
+        return 0
+
+    try:
+        return int(
+            match.group(1)
+        )
+    except Exception:
+        return 0
+
+
+def parse_search(
+    output,
+    wanted_package,
+):
+    blocks = re.split(
+        r"\n---\n",
+        output,
+    )
+
+    for block in blocks:
+        fields = {}
+
+        identifier_type = ""
+
+        for raw in block.splitlines():
+            line = raw.strip()
+
+            if line.startswith(
+                "Identifier:"
+            ):
+                value = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+                if " [" in value:
+                    identifier, suffix = value.rsplit(
+                        " [",
+                        1,
+                    )
+
+                    fields[
+                        "component_id"
+                    ] = identifier.strip()
+
+                    identifier_type = (
+                        suffix.rstrip(
+                            "]"
+                        ).strip()
+                    )
+
+                else:
+                    fields[
+                        "component_id"
+                    ] = value
+
+            elif line.startswith(
+                "Name:"
+            ):
+                fields[
+                    "name"
+                ] = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+            elif line.startswith(
+                "Summary:"
+            ):
+                fields[
+                    "summary"
+                ] = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+            elif line.startswith(
+                "Package:"
+            ):
+                fields[
+                    "package"
+                ] = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+            elif line.startswith(
+                "Homepage:"
+            ):
+                fields[
+                    "homepage"
+                ] = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+            elif line.startswith(
+                "Icon:"
+            ):
+                fields[
+                    "icon"
+                ] = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+        if (
+            fields.get(
+                "package"
+            )
+            == wanted_package
+            and identifier_type
+            == "desktop-application"
+        ):
+            return fields
+
+    return {}
+
+
+def apt_candidate(package):
+    if not executable(
+        APT_CACHE
+    ):
+        return ""
+
+    rc, output, _error = run(
+        [
+            APT_CACHE,
+            "policy",
+            package,
+        ]
+    )
+
+    if rc != 0:
+        return ""
+
+    for raw in output.splitlines():
+        line = raw.strip()
+
+        if not line.startswith(
+            "Candidate:"
+        ):
+            continue
+
+        candidate = line.split(
+            ":",
+            1,
+        )[1].strip()
+
+        if candidate == "(none)":
+            return ""
+
+        return candidate
+
+    return ""
+
+
+def package_installed(package):
+    if not executable(
+        DPKG_QUERY
+    ):
+        return False
+
+    rc, output, _error = run(
+        [
+            DPKG_QUERY,
+            "-W",
+            "-f=${Status}",
+            package,
+        ]
+    )
+
+    return (
+        rc == 0
+        and output.strip()
+        == "install ok installed"
+    )
+
+
+def curated_apps():
+    if not executable(
+        APPSTREAMCLI
+    ):
+        return []
+
+    result = []
+
+    for specification in CURATED:
+        rc, output, _error = run(
+            [
+                APPSTREAMCLI,
+                "search",
+                specification[
+                    "query"
+                ],
+            ]
+        )
+
+        if rc != 0:
+            continue
+
+        component = parse_search(
+            output,
+            specification[
+                "package"
+            ],
+        )
+
+        if not component:
+            continue
+
+        candidate = apt_candidate(
+            specification[
+                "package"
+            ]
+        )
+
+        installed = package_installed(
+            specification[
+                "package"
+            ]
+        )
+
+        if (
+            not installed
+            and not candidate
+        ):
+            continue
+
+        result.append(
+            {
+                "component_id":
+                    component.get(
+                        "component_id",
+                        "",
+                    ),
+                "name":
+                    component.get(
+                        "name",
+                        specification[
+                            "package"
+                        ],
+                    ),
+                "summary":
+                    component.get(
+                        "summary",
+                        "",
+                    ),
+                "package":
+                    specification[
+                        "package"
+                    ],
+                "candidate":
+                    candidate,
+                "installed":
+                    installed,
+                "homepage":
+                    component.get(
+                        "homepage",
+                        "",
+                    ),
+                "appstream_icon":
+                    component.get(
+                        "icon",
+                        "",
+                    ),
+                "category":
+                    specification[
+                        "category"
+                    ],
+                "category_label":
+                    specification[
+                        "category_label"
+                    ],
+                "category_icon":
+                    specification[
+                        "category_icon"
+                    ],
+            }
+        )
+
+    return result
+
+
+def available_updates():
+    result = {
+        "count": 0,
+        "iulinux_count": 0,
+        "packages": [],
+    }
+
+    if not executable(
+        APT
+    ):
+        return result
+
+    rc, output, _error = run(
+        [
+            APT,
+            "list",
+            "--upgradable",
+        ],
+        timeout=8.0,
+    )
+
+    if rc != 0:
+        return result
+
+    packages = []
+
+    for raw in output.splitlines():
+        line = raw.strip()
+
+        if (
+            not line
+            or line.startswith(
+                "Listing"
+            )
+            or "/" not in line
+        ):
+            continue
+
+        name = line.split(
+            "/",
+            1,
+        )[0].strip()
+
+        if not name:
+            continue
+
+        packages.append(
+            name
+        )
+
+    result[
+        "packages"
+    ] = packages
+
+    result[
+        "count"
+    ] = len(
+        packages
+    )
+
+    result[
+        "iulinux_count"
+    ] = sum(
+        1
+        for name in packages
+        if name.startswith(
+            "iulinux-"
+        )
+    )
+
+    return result
+
+
+def build_report():
+    featured = curated_apps()
+
+    updates = available_updates()
+
+    count = appstream_component_count()
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "catalog_available":
+            count > 0,
+        "catalog_components":
+            count,
+        "featured_count":
+            len(
+                featured
+            ),
+        "featured":
+            featured,
+        "updates":
+            updates,
+        "reboot_required":
+            REBOOT_REQUIRED.is_file(),
+        "discover_available":
+            executable(
+                DISCOVER
+            ),
+        "packagekit_expected":
+            executable(
+                DISCOVER
+            ),
+        "firmware_tool_available":
+            executable(
+                FWUPDMGR
+            ),
+        "catalog_provider":
+            "AppStream",
+        "transaction_provider":
+            "PackageKit",
+        "package_provider":
+            "APT",
+        "authorization_provider":
+            "Polkit",
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            sort_keys=True,
+        )
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

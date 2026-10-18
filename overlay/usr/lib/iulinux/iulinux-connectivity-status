@@ -1,0 +1,651 @@
+#!/usr/bin/python3
+
+import json
+import os
+import subprocess
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+NMCLI = os.environ.get(
+    "IULINUX_NMCLI",
+    "/usr/bin/nmcli",
+)
+
+IP = os.environ.get(
+    "IULINUX_IP",
+    "/usr/sbin/ip",
+)
+
+RFKILL = os.environ.get(
+    "IULINUX_RFKILL",
+    "/usr/sbin/rfkill",
+)
+
+BLUETOOTHCTL = os.environ.get(
+    "IULINUX_BLUETOOTHCTL",
+    "/usr/bin/bluetoothctl",
+)
+
+
+def executable(path):
+    return (
+        Path(path).is_file()
+        and os.access(
+            path,
+            os.X_OK,
+        )
+    )
+
+
+def run(
+    command,
+    timeout=3.0,
+):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+        return (
+            result.returncode,
+            result.stdout.strip(),
+            result.stderr.strip(),
+        )
+
+    except Exception:
+        return (
+            -1,
+            "",
+            "",
+        )
+
+
+def parse_ip_addresses():
+    addresses = {}
+
+    if not executable(
+        IP
+    ):
+        return addresses
+
+    rc, stdout, _stderr = run(
+        [
+            IP,
+            "-j",
+            "address",
+        ]
+    )
+
+    if rc != 0:
+        return addresses
+
+    try:
+        payload = json.loads(
+            stdout
+        )
+    except Exception:
+        return addresses
+
+    if not isinstance(
+        payload,
+        list,
+    ):
+        return addresses
+
+    for interface in payload:
+        if not isinstance(
+            interface,
+            dict,
+        ):
+            continue
+
+        name = interface.get(
+            "ifname"
+        )
+
+        if not name:
+            continue
+
+        ipv4 = []
+        ipv6 = []
+
+        for item in interface.get(
+            "addr_info",
+            [],
+        ):
+            if not isinstance(
+                item,
+                dict,
+            ):
+                continue
+
+            local = item.get(
+                "local"
+            )
+
+            prefix = item.get(
+                "prefixlen"
+            )
+
+            family = item.get(
+                "family"
+            )
+
+            if not local:
+                continue
+
+            value = str(
+                local
+            )
+
+            if prefix is not None:
+                value += (
+                    "/"
+                    + str(prefix)
+                )
+
+            if family == "inet":
+                ipv4.append(
+                    value
+                )
+
+            elif family == "inet6":
+                ipv6.append(
+                    value
+                )
+
+        addresses[name] = {
+            "ipv4":
+                ipv4,
+            "ipv6":
+                ipv6,
+            "mac":
+                interface.get(
+                    "address",
+                    "",
+                ),
+        }
+
+    return addresses
+
+
+def parse_networkmanager():
+    result = {
+        "available":
+            executable(
+                NMCLI
+            ),
+        "wifi_available":
+            False,
+        "wifi_enabled":
+            None,
+        "devices":
+            [],
+    }
+
+    if not result[
+        "available"
+    ]:
+        return result
+
+    rc, stdout, _stderr = run(
+        [
+            NMCLI,
+            "-t",
+            "-f",
+            "DEVICE,TYPE,STATE,CONNECTION",
+            "device",
+            "status",
+        ]
+    )
+
+    if rc != 0:
+        return result
+
+    addresses = (
+        parse_ip_addresses()
+    )
+
+    devices = []
+
+    for raw in stdout.splitlines():
+        if not raw.strip():
+            continue
+
+        parts = raw.split(
+            ":",
+            3,
+        )
+
+        while len(parts) < 4:
+            parts.append(
+                ""
+            )
+
+        (
+            interface,
+            device_type,
+            state,
+            connection,
+        ) = parts
+
+        if (
+            not interface
+            or device_type
+            == "loopback"
+        ):
+            continue
+
+        if device_type in {
+            "wifi",
+            "wifi-p2p",
+        }:
+            result[
+                "wifi_available"
+            ] = True
+
+        info = addresses.get(
+            interface,
+            {},
+        )
+
+        devices.append(
+            {
+                "interface":
+                    interface,
+                "type":
+                    device_type,
+                "state":
+                    state,
+                "connection":
+                    connection.replace(
+                        r"\:",
+                        ":",
+                    ),
+                "connected":
+                    state.startswith(
+                        "connected"
+                    ),
+                "ipv4":
+                    info.get(
+                        "ipv4",
+                        [],
+                    ),
+                "ipv6":
+                    info.get(
+                        "ipv6",
+                        [],
+                    ),
+                "mac":
+                    info.get(
+                        "mac",
+                        "",
+                    ),
+            }
+        )
+
+    result[
+        "devices"
+    ] = devices
+
+    rc, stdout, _stderr = run(
+        [
+            NMCLI,
+            "radio",
+            "wifi",
+        ]
+    )
+
+    if rc == 0:
+        state = stdout.strip().lower()
+
+        if state in {
+            "enabled",
+            "disabled",
+        }:
+            result[
+                "wifi_enabled"
+            ] = (
+                state
+                == "enabled"
+            )
+
+    return result
+
+
+def parse_rfkill_bluetooth():
+    state = {
+        "present":
+            False,
+        "soft_blocked":
+            None,
+        "hard_blocked":
+            None,
+    }
+
+    if not executable(
+        RFKILL
+    ):
+        return state
+
+    rc, stdout, _stderr = run(
+        [
+            RFKILL,
+            "list",
+            "bluetooth",
+        ]
+    )
+
+    if rc != 0:
+        return state
+
+    if not stdout.strip():
+        return state
+
+    state[
+        "present"
+    ] = True
+
+    for raw in stdout.splitlines():
+        line = raw.strip().lower()
+
+        if line.startswith(
+            "soft blocked:"
+        ):
+            state[
+                "soft_blocked"
+            ] = (
+                line.split(
+                    ":",
+                    1,
+                )[1].strip()
+                == "yes"
+            )
+
+        elif line.startswith(
+            "hard blocked:"
+        ):
+            state[
+                "hard_blocked"
+            ] = (
+                line.split(
+                    ":",
+                    1,
+                )[1].strip()
+                == "yes"
+            )
+
+    return state
+
+
+def parse_bluetooth():
+    rfkill = (
+        parse_rfkill_bluetooth()
+    )
+
+    result = {
+        "available":
+            rfkill[
+                "present"
+            ],
+        "controller":
+            "",
+        "name":
+            "",
+        "powered":
+            None,
+        "discoverable":
+            None,
+        "soft_blocked":
+            rfkill[
+                "soft_blocked"
+            ],
+        "hard_blocked":
+            rfkill[
+                "hard_blocked"
+            ],
+        "connected_count":
+            0,
+        "connected_devices":
+            [],
+    }
+
+    if not executable(
+        BLUETOOTHCTL
+    ):
+        return result
+
+    rc, stdout, _stderr = run(
+        [
+            BLUETOOTHCTL,
+            "show",
+        ]
+    )
+
+    if (
+        rc == 0
+        and stdout.strip()
+    ):
+        for raw in stdout.splitlines():
+            line = raw.strip()
+
+            if line.startswith(
+                "Controller "
+            ):
+                pieces = line.split()
+
+                if len(
+                    pieces
+                ) >= 2:
+                    result[
+                        "controller"
+                    ] = pieces[1]
+
+                    result[
+                        "available"
+                    ] = True
+
+            elif line.startswith(
+                "Name:"
+            ):
+                result[
+                    "name"
+                ] = line.split(
+                    ":",
+                    1,
+                )[1].strip()
+
+            elif line.startswith(
+                "Powered:"
+            ):
+                result[
+                    "powered"
+                ] = (
+                    line.split(
+                        ":",
+                        1,
+                    )[1].strip().lower()
+                    == "yes"
+                )
+
+            elif line.startswith(
+                "Discoverable:"
+            ):
+                result[
+                    "discoverable"
+                ] = (
+                    line.split(
+                        ":",
+                        1,
+                    )[1].strip().lower()
+                    == "yes"
+                )
+
+    rc, stdout, _stderr = run(
+        [
+            BLUETOOTHCTL,
+            "devices",
+            "Connected",
+        ]
+    )
+
+    if rc == 0:
+        devices = []
+
+        for raw in stdout.splitlines():
+            line = raw.strip()
+
+            if not line.startswith(
+                "Device "
+            ):
+                continue
+
+            pieces = line.split(
+                maxsplit=2
+            )
+
+            if len(
+                pieces
+            ) < 2:
+                continue
+
+            devices.append(
+                {
+                    "address":
+                        pieces[1],
+                    "name":
+                        pieces[2]
+                        if len(
+                            pieces
+                        ) >= 3
+                        else pieces[1],
+                }
+            )
+
+        result[
+            "connected_devices"
+        ] = devices
+
+        result[
+            "connected_count"
+        ] = len(
+            devices
+        )
+
+    return result
+
+
+def primary_device(devices):
+    connected = [
+        item
+        for item in devices
+        if item.get(
+            "connected",
+            False,
+        )
+    ]
+
+    priorities = {
+        "ethernet":
+            0,
+        "wifi":
+            1,
+        "gsm":
+            2,
+        "wireguard":
+            3,
+        "tun":
+            4,
+    }
+
+    connected.sort(
+        key=lambda item:
+            priorities.get(
+                item.get(
+                    "type",
+                    "",
+                ),
+                50,
+            )
+    )
+
+    if connected:
+        return connected[0]
+
+    return None
+
+
+def build_report():
+    network = (
+        parse_networkmanager()
+    )
+
+    bluetooth = (
+        parse_bluetooth()
+    )
+
+    primary = primary_device(
+        network[
+            "devices"
+        ]
+    )
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "network_provider":
+            "NetworkManager"
+            if network[
+                "available"
+            ]
+            else "Unavailable",
+        "network_manager_available":
+            network[
+                "available"
+            ],
+        "wifi_available":
+            network[
+                "wifi_available"
+            ],
+        "wifi_enabled":
+            network[
+                "wifi_enabled"
+            ],
+        "network_devices":
+            network[
+                "devices"
+            ],
+        "primary_network":
+            primary,
+        "bluetooth_provider":
+            "BlueZ"
+            if executable(
+                BLUETOOTHCTL
+            )
+            else "Unavailable",
+        "bluetooth":
+            bluetooth,
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            sort_keys=True,
+        )
+    )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

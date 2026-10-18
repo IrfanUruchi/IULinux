@@ -174,9 +174,188 @@ def read_power_profiles():
         return active, supported
 
 
+def _read_text(path):
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return None
+
+
+def _read_int(path):
+    value = _read_text(path)
+
+    if value is None:
+        return None
+
+    try:
+        return int(value)
+    except Exception:
+        return None
+
+
+def read_power_supply():
+    root = Path(
+        os.environ.get(
+            "IULINUX_POWER_SUPPLY_ROOT",
+            "/sys/class/power_supply",
+        )
+    )
+
+    battery = {
+        "present": False,
+        "percent": None,
+        "status": "Unavailable",
+        "energy_now_wh": None,
+        "energy_full_wh": None,
+        "energy_design_wh": None,
+        "health_percent": None,
+        "power_w": None,
+        "time_remaining_minutes": None,
+        "charge_limit_percent": None,
+    }
+
+    try:
+        supplies = sorted(path for path in root.iterdir() if path.is_dir())
+    except Exception:
+        supplies = []
+
+    batteries = []
+    external_online_values = []
+
+    for supply in supplies:
+        supply_type = _read_text(supply / "type")
+
+        if supply_type == "Battery":
+            present = _read_int(supply / "present")
+
+            if present == 0:
+                continue
+
+            batteries.append(supply)
+            continue
+
+        online = _read_int(supply / "online")
+
+        if online is not None:
+            external_online_values.append(online == 1)
+
+    external_power_online = None
+
+    if external_online_values:
+        external_power_online = any(external_online_values)
+
+    if not batteries:
+        return {
+            "battery": battery,
+            "external_power_online": external_power_online,
+        }
+
+    battery["present"] = True
+
+    statuses = [
+        value
+        for value in (
+            _read_text(path / "status")
+            for path in batteries
+        )
+        if value
+    ]
+
+    if "Charging" in statuses:
+        battery["status"] = "Charging"
+    elif "Discharging" in statuses:
+        battery["status"] = "Discharging"
+    elif statuses and all(value == "Full" for value in statuses):
+        battery["status"] = "Full"
+    elif statuses:
+        battery["status"] = statuses[0]
+
+    def sum_micro_units(field):
+        values = [_read_int(path / field) for path in batteries]
+
+        if any(value is None for value in values):
+            return None
+
+        return round(sum(values) / 1_000_000, 1)
+
+    energy_now = sum_micro_units("energy_now")
+    energy_full = sum_micro_units("energy_full")
+    energy_design = sum_micro_units("energy_full_design")
+    power_now = sum_micro_units("power_now")
+
+    battery["energy_now_wh"] = energy_now
+    battery["energy_full_wh"] = energy_full
+    battery["energy_design_wh"] = energy_design
+    battery["power_w"] = power_now
+
+    if (
+        energy_now is not None
+        and energy_full is not None
+        and energy_full > 0
+    ):
+        battery["percent"] = max(
+            0,
+            min(100, round((energy_now / energy_full) * 100)),
+        )
+    else:
+        capacities = [
+            value
+            for value in (
+                _read_int(path / "capacity")
+                for path in batteries
+            )
+            if value is not None
+        ]
+
+        if capacities:
+            battery["percent"] = max(
+                0,
+                min(100, round(sum(capacities) / len(capacities))),
+            )
+
+    if (
+        energy_full is not None
+        and energy_design is not None
+        and energy_design > 0
+    ):
+        battery["health_percent"] = round(
+            (energy_full / energy_design) * 100,
+            1,
+        )
+
+    if (
+        battery["status"] == "Discharging"
+        and energy_now is not None
+        and power_now is not None
+        and power_now > 0.1
+    ):
+        battery["time_remaining_minutes"] = max(
+            0,
+            round((energy_now / power_now) * 60),
+        )
+
+    thresholds = [
+        value
+        for value in (
+            _read_int(path / "charge_control_end_threshold")
+            for path in batteries
+        )
+        if value is not None
+    ]
+
+    if thresholds and len(set(thresholds)) == 1:
+        battery["charge_limit_percent"] = thresholds[0]
+
+    return {
+        "battery": battery,
+        "external_power_online": external_power_online,
+    }
+
+
 cpu = read_cpu()
 ram_percent, ram_used_gib = read_memory()
 power, power_profiles = read_power_profiles()
+power_supply = read_power_supply()
 
 print(
     json.dumps(
@@ -187,6 +366,8 @@ print(
             "gpu": read_gpu(),
             "power": power,
             "power_profiles": power_profiles,
+            "battery": power_supply["battery"],
+            "external_power_online": power_supply["external_power_online"],
         },
         separators=(",", ":"),
     )

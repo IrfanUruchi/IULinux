@@ -1,0 +1,1044 @@
+#!/usr/bin/python3
+
+import grp
+import json
+import os
+import pwd
+import re
+import stat
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+POWERCAP_ROOT = Path(
+    os.environ.get(
+        "IULINUX_POWERCAP_ROOT",
+        "/sys/class/powercap",
+    )
+)
+
+ASUS_ARMOURY_ROOT = Path(
+    os.environ.get(
+        "IULINUX_ASUS_ARMOURY_ROOT",
+        "/sys/class/firmware-attributes/asus-armoury/attributes",
+    )
+)
+
+
+def read_text(path):
+    try:
+        return path.read_text().strip()
+    except Exception:
+        return None
+
+
+def read_int(path):
+    value = read_text(path)
+
+    if value is None:
+        return None
+
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def watts(value_uw):
+    if value_uw is None:
+        return None
+
+    return round(
+        value_uw / 1_000_000,
+        3,
+    )
+
+
+def owner_name(uid):
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except Exception:
+        return str(uid)
+
+
+def group_name(gid):
+    try:
+        return grp.getgrgid(gid).gr_name
+    except Exception:
+        return str(gid)
+
+
+def access_metadata(path):
+    try:
+        info = path.stat()
+    except Exception:
+        return {
+            "readable": False,
+            "current_user_writable": False,
+            "filesystem_has_write_bit": False,
+            "access": "unavailable",
+            "owner": "",
+            "group": "",
+            "mode": "",
+        }
+
+    mode = stat.S_IMODE(
+        info.st_mode
+    )
+
+    has_write_bit = bool(
+        mode
+        & (
+            stat.S_IWUSR
+            | stat.S_IWGRP
+            | stat.S_IWOTH
+        )
+    )
+
+    # A detector may itself be executed as root during tests or
+    # package validation. Root being able to write must never be
+    # reported to the UI as ordinary user access.
+    process_writable = os.access(
+        path,
+        os.W_OK,
+    )
+
+    effective_uid = os.geteuid()
+
+    user_writable = (
+        effective_uid != 0
+        and process_writable
+    )
+
+    if user_writable:
+        access = "user"
+    elif has_write_bit:
+        # Typical sysfs hardware control: writable only through
+        # an authorized privileged component.
+        access = "privileged"
+    else:
+        access = "read-only"
+
+    return {
+        "readable": os.access(
+            path,
+            os.R_OK,
+        ),
+        "current_user_writable":
+            user_writable,
+        "current_process_writable":
+            process_writable,
+        "effective_uid":
+            effective_uid,
+        "filesystem_has_write_bit":
+            has_write_bit,
+        "access": access,
+        "owner": owner_name(
+            info.st_uid
+        ),
+        "group": group_name(
+            info.st_gid
+        ),
+        "mode": f"{mode:04o}",
+    }
+
+
+def classify_backend(path):
+    identifier = str(
+        path
+    ).lower()
+
+    if "intel-rapl-mmio" in identifier:
+        return {
+            "id": "intel-rapl-mmio",
+            "name": "Intel RAPL MMIO",
+            "semantics": "intel-rapl",
+        }
+
+    if "intel-rapl" in identifier:
+        return {
+            "id": "intel-rapl",
+            "name": "Intel RAPL",
+            "semantics": "intel-rapl",
+        }
+
+    if "amd" in identifier:
+        return {
+            "id": "amd-powercap",
+            "name": "AMD powercap",
+            "semantics": "backend-defined",
+        }
+
+    return {
+        "id": "linux-powercap",
+        "name": "Linux powercap",
+        "semantics": "backend-defined",
+    }
+
+
+def constraint_role(
+    backend,
+    raw_name,
+):
+    name = (
+        raw_name
+        or ""
+    ).strip().lower()
+
+    name = name.replace(
+        "-",
+        "_",
+    ).replace(
+        " ",
+        "_",
+    )
+
+    # Only infer PL-like semantics from names the backend itself
+    # provides. Never infer PL1/PL2 solely from array position.
+    if backend["semantics"] == "intel-rapl":
+        if name in {
+            "long_term",
+            "longterm",
+            "sustained",
+            "pl1",
+        }:
+            return "sustained"
+
+        if name in {
+            "short_term",
+            "shortterm",
+            "burst",
+            "pl2",
+        }:
+            return "short-term"
+
+    return "backend-defined"
+
+
+def constraint_label(
+    backend,
+    raw_name,
+    role,
+):
+    if (
+        backend["semantics"]
+        == "intel-rapl"
+    ):
+        if role == "sustained":
+            return "Sustained power (PL1)"
+
+        if role == "short-term":
+            return "Short-term power (PL2)"
+
+    if raw_name:
+        normalized = (
+            raw_name.replace(
+                "_",
+                " ",
+            )
+            .strip()
+            .lower()
+        )
+
+        if normalized == "peak power":
+            return "Reported peak power"
+
+        return normalized.title()
+
+    return "Reported power constraint"
+
+
+def constraint_indexes(domain):
+    indexes = set()
+
+    pattern = re.compile(
+        r"^constraint_(\d+)_power_limit_uw$"
+    )
+
+    try:
+        entries = list(
+            domain.iterdir()
+        )
+    except Exception:
+        return []
+
+    for entry in entries:
+        match = pattern.match(
+            entry.name
+        )
+
+        if match:
+            indexes.add(
+                int(
+                    match.group(1)
+                )
+            )
+
+    return sorted(
+        indexes
+    )
+
+
+def inspect_constraint(
+    domain,
+    backend,
+    index,
+):
+    prefix = (
+        domain
+        / f"constraint_{index}"
+    )
+
+    limit_path = Path(
+        str(prefix)
+        + "_power_limit_uw"
+    )
+
+    name = read_text(
+        Path(
+            str(prefix)
+            + "_name"
+        )
+    )
+
+    role = constraint_role(
+        backend,
+        name,
+    )
+
+    limit_uw = read_int(
+        limit_path
+    )
+
+    result = {
+        "index": index,
+        "name": name or "",
+        "role": role,
+        "label": constraint_label(
+            backend,
+            name,
+            role,
+        ),
+        "power_limit_uw": limit_uw,
+        "power_limit_w": watts(
+            limit_uw
+        ),
+        "min_power_uw": read_int(
+            Path(
+                str(prefix)
+                + "_min_power_uw"
+            )
+        ),
+        "max_power_uw": read_int(
+            Path(
+                str(prefix)
+                + "_max_power_uw"
+            )
+        ),
+        "time_window_us": read_int(
+            Path(
+                str(prefix)
+                + "_time_window_us"
+            )
+        ),
+        "min_time_window_us": read_int(
+            Path(
+                str(prefix)
+                + "_min_time_window_us"
+            )
+        ),
+        "max_time_window_us": read_int(
+            Path(
+                str(prefix)
+                + "_max_time_window_us"
+            )
+        ),
+        "control": access_metadata(
+            limit_path
+        ),
+    }
+
+    result["min_power_w"] = watts(
+        result["min_power_uw"]
+    )
+
+    result["max_power_w"] = watts(
+        result["max_power_uw"]
+    )
+
+    return result
+
+
+def inspect_domain(path):
+    backend = classify_backend(
+        path
+    )
+
+    constraints = [
+        inspect_constraint(
+            path,
+            backend,
+            index,
+        )
+        for index
+        in constraint_indexes(
+            path
+        )
+    ]
+
+    return {
+        "path": str(path),
+        "name": (
+            read_text(
+                path / "name"
+            )
+            or path.name
+        ),
+        "enabled": read_int(
+            path / "enabled"
+        ),
+        "backend_id":
+            backend["id"],
+        "backend_name":
+            backend["name"],
+        "semantics":
+            backend["semantics"],
+        "constraints":
+            constraints,
+    }
+
+
+def discover_powercap_domains():
+    if not POWERCAP_ROOT.is_dir():
+        return []
+
+    domains = []
+    seen = set()
+
+    try:
+        entries = sorted(
+            POWERCAP_ROOT.iterdir(),
+            key=lambda item:
+                item.name,
+        )
+    except Exception:
+        return []
+
+    # /sys/class/powercap commonly contains symlinked class
+    # devices. is_dir() intentionally follows the symlink.
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+
+        if not constraint_indexes(
+            entry
+        ):
+            continue
+
+        try:
+            identity = str(
+                entry.resolve()
+            )
+        except Exception:
+            identity = str(
+                entry
+            )
+
+        if identity in seen:
+            continue
+
+        seen.add(
+            identity
+        )
+
+        domains.append(
+            inspect_domain(
+                entry
+            )
+        )
+
+    return domains
+
+
+def domain_score(domain):
+    score = 0
+
+    if (
+        domain["backend_id"]
+        == "intel-rapl-mmio"
+    ):
+        score += 200
+
+    elif (
+        domain["backend_id"]
+        == "intel-rapl"
+    ):
+        score += 100
+
+    name = domain[
+        "name"
+    ].lower()
+
+    if "package" in name:
+        score += 60
+
+    roles = {
+        item["role"]
+        for item
+        in domain["constraints"]
+    }
+
+    if "sustained" in roles:
+        score += 20
+
+    if "short-term" in roles:
+        score += 20
+
+    score += len(
+        domain["constraints"]
+    )
+
+    return score
+
+
+def processor_domain_candidate(domain):
+    backend_id = domain.get(
+        "backend_id",
+        "",
+    )
+
+    if backend_id in {
+        "intel-rapl-mmio",
+        "intel-rapl",
+        "amd-powercap",
+    }:
+        return True
+
+    name = domain.get(
+        "name",
+        "",
+    ).lower()
+
+    processor_terms = (
+        "cpu",
+        "package",
+        "processor",
+        "socket",
+    )
+
+    return any(
+        term in name
+        for term in processor_terms
+    )
+
+
+def select_processor_domain(
+    domains,
+):
+    candidates = [
+        domain
+        for domain in domains
+        if processor_domain_candidate(
+            domain
+        )
+    ]
+
+    if not candidates:
+        return None
+
+    return max(
+        candidates,
+        key=domain_score,
+    )
+
+
+def inspect_asus_armoury():
+    result = {
+        "provider": "asus-armoury",
+        "present":
+            ASUS_ARMOURY_ROOT.is_dir(),
+        "candidate_attributes": [],
+    }
+
+    if not result["present"]:
+        return result
+
+    keywords = (
+        "cpu",
+        "ppt",
+        "power",
+        "spl",
+        "sppt",
+        "fppt",
+    )
+
+    try:
+        entries = sorted(
+            ASUS_ARMOURY_ROOT.iterdir(),
+            key=lambda item:
+                item.name,
+        )
+    except Exception:
+        return result
+
+    for entry in entries:
+        if not entry.is_dir():
+            continue
+
+        lowered = (
+            entry.name.lower()
+        )
+
+        if not any(
+            keyword in lowered
+            for keyword
+            in keywords
+        ):
+            continue
+
+        current = (
+            entry
+            / "current_value"
+        )
+
+        result[
+            "candidate_attributes"
+        ].append(
+            {
+                "name":
+                    entry.name,
+                "current_value":
+                    read_text(
+                        current
+                    ),
+                "control":
+                    access_metadata(
+                        current
+                    ),
+            }
+        )
+
+    return result
+
+
+def inspect_vendor_backends():
+    backends = []
+
+    asus = inspect_asus_armoury()
+
+    if asus.get("present"):
+        backends.append(
+            asus
+        )
+
+    return backends
+
+
+def positive_number(
+    value,
+):
+    try:
+        number = float(
+            value
+        )
+    except Exception:
+        return None
+
+    if number <= 0:
+        return None
+
+    return number
+
+
+def constraint_for_role(
+    domain,
+    role,
+):
+    if not isinstance(
+        domain,
+        dict,
+    ):
+        return None
+
+    matches = [
+        item
+        for item in domain.get(
+            "constraints",
+            [],
+        )
+        if item.get("role") == role
+    ]
+
+    if len(matches) != 1:
+        return None
+
+    return matches[0]
+
+
+def derive_role_range(
+    domains,
+    selected,
+    role,
+):
+    selected_constraint = (
+        constraint_for_role(
+            selected,
+            role,
+        )
+    )
+
+    if selected_constraint is None:
+        return None
+
+    current = positive_number(
+        selected_constraint.get(
+            "power_limit_w"
+        )
+    )
+
+    if current is None:
+        return None
+
+    explicit_min = positive_number(
+        selected_constraint.get(
+            "min_power_w"
+        )
+    )
+
+    if (
+        explicit_min is not None
+        and explicit_min > current
+    ):
+        explicit_min = None
+
+    explicit_max = positive_number(
+        selected_constraint.get(
+            "max_power_w"
+        )
+    )
+
+    explicit_valid = (
+        explicit_max is not None
+        and explicit_max >= current
+    )
+
+    # peak_power is NEVER a PL1/PL2 endpoint.
+    #
+    # It is used only as a sanity ceiling when evaluating another
+    # package view of the SAME PL role. This prevents obviously
+    # nonsensical peer values from becoming Custom slider maxima.
+    peak_sanity = None
+
+    for item in selected.get(
+        "constraints",
+        [],
+    ):
+        if (
+            item.get("name")
+            != "peak_power"
+        ):
+            continue
+
+        peak_sanity = positive_number(
+            item.get(
+                "power_limit_w"
+            )
+        )
+
+        if peak_sanity is not None:
+            break
+
+    peer_candidates = []
+
+    for domain in domains:
+        if not isinstance(
+            domain,
+            dict,
+        ):
+            continue
+
+        if (
+            domain.get("path")
+            == selected.get("path")
+        ):
+            continue
+
+        if (
+            domain.get("name")
+            != selected.get("name")
+        ):
+            continue
+
+        if (
+            domain.get("semantics")
+            != selected.get("semantics")
+        ):
+            continue
+
+        if domain.get(
+            "enabled"
+        ) == 0:
+            continue
+
+        peer_constraint = (
+            constraint_for_role(
+                domain,
+                role,
+            )
+        )
+
+        if peer_constraint is None:
+            continue
+
+        peer_value = positive_number(
+            peer_constraint.get(
+                "power_limit_w"
+            )
+        )
+
+        if (
+            peer_value is None
+            or peer_value < current
+        ):
+            continue
+
+        # A same-role peer above package peak_power is internally
+        # inconsistent and must not define the Custom range.
+        if (
+            peak_sanity is not None
+            and peer_value > peak_sanity
+        ):
+            continue
+
+        peer_candidates.append(
+            (
+                peer_value,
+                domain,
+            )
+        )
+
+    peer = None
+
+    if peer_candidates:
+        peer = min(
+            peer_candidates,
+            key=lambda item:
+                item[0],
+        )
+
+    # If an enabled package view already exposes the SAME PL role
+    # above the selected interface's reported maximum, that maximum
+    # cannot represent the real usable ceiling for this machine.
+    #
+    # Crucially this remains true even after the user temporarily
+    # lowers the active PL value.
+    if (
+        explicit_valid
+        and peer is not None
+        and peer[0] > explicit_max
+    ):
+        peer_value, peer_domain = peer
+
+        return {
+            "role":
+                role,
+            "current_w":
+                current,
+            "min_w":
+                explicit_min,
+            "max_w":
+                peer_value,
+            "max_source":
+                "peer-role-limit",
+            "source_backend":
+                peer_domain.get(
+                    "backend_id"
+                ),
+            "source_domain":
+                peer_domain.get(
+                    "name"
+                ),
+        }
+
+    if explicit_valid:
+        return {
+            "role":
+                role,
+            "current_w":
+                current,
+            "min_w":
+                explicit_min,
+            "max_w":
+                explicit_max,
+            "max_source":
+                "selected-explicit-max",
+            "source_backend":
+                selected.get(
+                    "backend_id"
+                ),
+            "source_domain":
+                selected.get(
+                    "name"
+                ),
+        }
+
+    if peer is not None:
+        peer_value, peer_domain = peer
+
+        return {
+            "role":
+                role,
+            "current_w":
+                current,
+            "min_w":
+                explicit_min,
+            "max_w":
+                peer_value,
+            "max_source":
+                "peer-role-limit",
+            "source_backend":
+                peer_domain.get(
+                    "backend_id"
+                ),
+            "source_domain":
+                peer_domain.get(
+                    "name"
+                ),
+        }
+
+    # Nothing trustworthy can prove a higher limit.
+    return {
+        "role":
+            role,
+        "current_w":
+            current,
+        "min_w":
+            explicit_min,
+        "max_w":
+            current,
+        "max_source":
+            "current-role-limit",
+        "source_backend":
+            selected.get(
+                "backend_id"
+            ),
+        "source_domain":
+            selected.get(
+                "name"
+            ),
+    }
+
+
+def derive_control_ranges(
+    domains,
+    selected,
+):
+    if not isinstance(
+        selected,
+        dict,
+    ):
+        return {}
+
+    if (
+        selected.get("semantics")
+        != "intel-rapl"
+    ):
+        return {}
+
+    result = {}
+
+    mapping = {
+        "pl1_w":
+            "sustained",
+        "pl2_w":
+            "short-term",
+    }
+
+    for key, role in mapping.items():
+        resolved = derive_role_range(
+            domains,
+            selected,
+            role,
+        )
+
+        if resolved is not None:
+            result[key] = resolved
+
+    return result
+
+
+def build_report():
+    domains = (
+        discover_powercap_domains()
+    )
+
+    selected = (
+        select_processor_domain(
+            domains
+        )
+    )
+
+    notes = []
+
+    if selected is None:
+        if domains:
+            notes.append(
+                "Powercap constraints were detected, but no processor domain could be identified safely."
+            )
+        else:
+            notes.append(
+                "No readable processor powercap constraints were detected."
+            )
+    else:
+        notes.append(
+            "Detection is read-only. No processor power settings were changed."
+        )
+
+        if (
+            selected["semantics"]
+            != "intel-rapl"
+        ):
+            notes.append(
+                "Constraint semantics are backend-defined and are not presented as Intel PL1/PL2."
+            )
+
+    return {
+        "schema_version":
+            SCHEMA_VERSION,
+        "read_only":
+            True,
+        "capability_detected":
+            selected is not None,
+        "powercap_root":
+            str(
+                POWERCAP_ROOT
+            ),
+        "selected_domain":
+            selected,
+        "control_ranges":
+            derive_control_ranges(
+                domains,
+                selected,
+            ),
+        "domains":
+            domains,
+        "vendor_backends":
+            inspect_vendor_backends(),
+        "notes":
+            notes,
+    }
+
+
+def main():
+    print(
+        json.dumps(
+            build_report(),
+            indent=2,
+            sort_keys=True,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()

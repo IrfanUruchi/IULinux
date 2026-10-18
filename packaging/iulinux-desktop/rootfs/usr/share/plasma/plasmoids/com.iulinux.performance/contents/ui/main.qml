@@ -91,6 +91,21 @@ PlasmoidItem {
         )
     }
 
+    // Launch the detailed IULinux Settings view on demand.
+    Plasma5Support.DataSource {
+        id: settingsLauncher
+
+        engine: "executable"
+        connectedSources: []
+
+        readonly property string command:
+            "/usr/bin/setsid -f /usr/bin/iulinux-settings --page performance"
+
+        onNewData: function(sourceName, data) {
+            disconnectSource(sourceName)
+        }
+    }
+
     Plasma5Support.DataSource {
         id: telemetry
 
@@ -436,6 +451,20 @@ PlasmoidItem {
                     "reports that they are safely supported."
 
                 opacity: 0.8
+            }
+
+            Kirigami.Separator {
+                Layout.fillWidth: true
+            }
+
+            Controls.Button {
+                Layout.fillWidth: true
+                text: "Open Performance Settings"
+
+                onClicked:
+                    settingsLauncher.connectSource(
+                        settingsLauncher.command
+                    )
             }
 
             Item {

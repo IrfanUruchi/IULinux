@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
-PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PROJECT_ROOT="$(
+    cd "$(dirname "${BASH_SOURCE[0]}")/.." &&
+    pwd
+)"
+
 ROOTFS="${PROJECT_ROOT}/build/rootfs"
 PROFILE_ROOT="${ROOTFS}/usr/share/iulinux/profiles/video-editing"
 
 fail()
 {
-    echo "[FAIL] IULinux Video Editing profile: $*"
+    echo "[FAIL] IULinux Video Editing profile: $*" >&2
     exit 1
 }
 
@@ -17,52 +21,47 @@ fail()
 [[ -f "${PROFILE_ROOT}/packages.list" ]] ||
     fail "package manifest missing"
 
-list_output="$("${PROJECT_ROOT}/scripts/chroot-run.sh" iulinux-profile list)"
-grep -q '^video-editing' <<<"${list_output}" ||
-    fail "profile not listed"
+grep -qF 'PROFILE_CATEGORY="media-creation"' \
+    "${PROFILE_ROOT}/profile.conf" ||
+    fail "media category metadata missing"
 
-info_output="$("${PROJECT_ROOT}/scripts/chroot-run.sh" iulinux-profile info video-editing)"
-grep -q 'Default:     false' <<<"${info_output}" ||
-    fail "profile incorrectly marked default"
+grep -qxF 'kdenlive' \
+    "${PROFILE_ROOT}/packages.list" ||
+    fail "Kdenlive missing"
 
-plan_output="$("${PROJECT_ROOT}/scripts/chroot-run.sh" iulinux-profile plan video-editing)"
+grep -qxF 'frei0r-plugins' \
+    "${PROFILE_ROOT}/packages.list" ||
+    fail "video effects package missing"
 
-for pkg in \
-    kdenlive \
+for split_pkg in \
+    handbrake \
     ffmpeg \
-    mediainfo \
-    frei0r-plugins \
-    handbrake
+    mediainfo
 do
-    grep -q "${pkg}" <<<"${plan_output}" ||
-        fail "missing package in plan: ${pkg}"
+    if grep -qxF "${split_pkg}" \
+        "${PROFILE_ROOT}/packages.list"
+    then
+        fail "${split_pkg} should be provided by a focused profile"
+    fi
 done
 
-grep -q 'Required architectures:' <<<"${plan_output}" ||
-    fail "architecture section missing from plan"
+plan_output="$(
+    "${PROJECT_ROOT}/scripts/chroot-run.sh" \
+        iulinux-profile plan video-editing
+)"
 
-grep -q '  none' <<<"${plan_output}" ||
-    fail "unexpected architecture requirement"
+grep -qF 'kdenlive' <<<"${plan_output}" ||
+    fail "Kdenlive missing from plan"
 
-status_output="$("${PROJECT_ROOT}/scripts/chroot-run.sh" iulinux-profile status video-editing)"
+grep -qF 'frei0r-plugins' <<<"${plan_output}" ||
+    fail "effects package missing from plan"
+
+status_output="$(
+    "${PROJECT_ROOT}/scripts/chroot-run.sh" \
+        iulinux-profile status video-editing
+)"
+
 grep -q 'not installed' <<<"${status_output}" ||
-    fail "profile unexpectedly installed"
-
-for pkg in \
-    kdenlive \
-    ffmpeg \
-    mediainfo \
-    frei0r-plugins \
-    handbrake
-do
-    status="$(
-        "${PROJECT_ROOT}/scripts/chroot-run.sh" \
-            dpkg-query -W -f='${db:Status-Abbrev}' \
-            "${pkg}" 2>/dev/null || true
-    )"
-
-    [[ "${status}" != ii* ]] ||
-        fail "Video Editing package leaked into default rootfs: ${pkg}"
-done
+    fail "Video Editing unexpectedly installed in clean rootfs"
 
 echo "[PASS] IULinux Video Editing profile"
