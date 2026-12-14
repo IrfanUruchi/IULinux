@@ -75,7 +75,7 @@ Beta 2 is distributed through the existing IULinux APT repository rather than th
 |---|---|
 | `iulinux-system` | `0.2~beta2-1` |
 | `iulinux-release` | `0.2~beta2-1` |
-| `iulinux-desktop` | `0.1~alpha1-56` |
+| `iulinux-desktop` | `0.1~alpha1-57` |
 | `iulinux-update` | `0.1~alpha1-3` |
 | `iulinux-repository` | `0.1~alpha1-2` |
 | `iulinux-archive-keyring` | `0.1~alpha1-4` |
