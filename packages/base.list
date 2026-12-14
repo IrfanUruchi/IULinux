@@ -8,6 +8,7 @@
 linux-generic
 linux-firmware
 initramfs-tools
+finalrd
 kmod
 
 # Init / session foundation
@@ -32,6 +33,7 @@ dmidecode
 e2fsprogs
 dosfstools
 parted
+fdisk
 gdisk
 udisks2
 upower
@@ -41,6 +43,10 @@ ca-certificates
 curl
 wget
 gnupg
+openssl
+file
+rsync
+git
 procps
 psmisc
 less
@@ -48,6 +54,19 @@ nano
 vim-tiny
 bash-completion
 man-db
+
+# Everyday archives and encryption
+tar
+gzip
+bzip2
+xz-utils
+zstd
+zip
+unzip
+7zip
+libarchive-tools
+cryptsetup
+libfuse2t64
 
 # Locale / console
 locales

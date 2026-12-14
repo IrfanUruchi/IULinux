@@ -159,8 +159,8 @@ Kirigami.ApplicationWindow {
             try {
                 const response = JSON.parse(packageTransactionBackend.transactionJson)
                 root.transactionData = response
-                if (response.kind === "done" && response.success === true) {
-                    root.detailsOpen = false
+                if (response.kind === "done") {
+                    if (response.success === true) root.detailsOpen = false
                     root.pageOffset = 0
                     root.searchCatalog()
                 }
@@ -238,7 +238,7 @@ Kirigami.ApplicationWindow {
             Item { Layout.fillHeight: (packagePreviewBackend ? packagePreviewBackend.busy : false) || root.previewData.simulated !== true }
             Controls.Label {
                 Layout.fillWidth: true
-                text: "Packages will be checked again before changes are made. Download and disk sizes are not yet available."
+                text: "The plan is checked again before requesting PackageKit authorization. Download and disk sizes are not yet available."
             }
             Controls.Button {
                 Layout.alignment: Qt.AlignRight
@@ -693,7 +693,7 @@ Kirigami.ApplicationWindow {
                             onClicked: {
                                 root.previewPackage = root.selectedApp.package
                                 root.previewAction = "install"
-                                root.showPackageDetails = false
+                                root.showPackageDetails = true
                                 root.previewData = ({})
                                 packagePreviewBackend.previewInstall(root.previewPackage)
                                 packagePreviewDialog.open()
@@ -708,7 +708,7 @@ Kirigami.ApplicationWindow {
                             onClicked: {
                                 root.previewPackage = root.selectedApp.package
                                 root.previewAction = "remove"
-                                root.showPackageDetails = false
+                                root.showPackageDetails = true
                                 root.previewData = ({})
                                 packagePreviewBackend.previewRemove(root.previewPackage)
                                 packagePreviewDialog.open()

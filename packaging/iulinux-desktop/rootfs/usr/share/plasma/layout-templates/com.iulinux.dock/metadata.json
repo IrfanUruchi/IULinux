@@ -1,0 +1,15 @@
+{
+    "KPackageStructure": "Plasma/LayoutTemplate",
+    "KPlugin": {
+        "Id": "com.iulinux.dock",
+        "Name": "IULinux Dock",
+        "Description": "Add the IULinux floating application dock without replacing existing panels",
+        "Icon": "preferences-desktop-plasma",
+        "EnabledByDefault": true,
+        "Version": "1.0"
+    },
+    "X-Plasma-ContainmentCategories": [
+        "panel"
+    ],
+    "X-Plasma-Shell": "plasmashell"
+}

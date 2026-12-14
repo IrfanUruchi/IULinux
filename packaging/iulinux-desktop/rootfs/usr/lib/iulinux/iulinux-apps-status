@@ -139,6 +139,7 @@ def run(
         result = subprocess.run(
             command,
             capture_output=True,
+            env={**os.environ, "LC_ALL": "C"},
             text=True,
             timeout=timeout,
             check=False,
@@ -466,75 +467,27 @@ def curated_apps():
 
 
 def available_updates():
-    result = {
-        "count": 0,
-        "iulinux_count": 0,
-        "packages": [],
-    }
-
-    if not executable(
-        APT
-    ):
+    result = {"available": False, "error": "", "count": 0,
+              "iulinux_count": 0, "packages": []}
+    if not executable(APT):
+        result["error"] = "APT is unavailable"
         return result
-
-    rc, output, _error = run(
-        [
-            APT,
-            "list",
-            "--upgradable",
-        ],
-        timeout=8.0,
-    )
-
+    rc, output, error = run([APT, "list", "--upgradable"], timeout=8.0)
     if rc != 0:
+        result["error"] = (error or "APT update query failed or timed out")[:500]
         return result
-
     packages = []
-
     for raw in output.splitlines():
         line = raw.strip()
-
-        if (
-            not line
-            or line.startswith(
-                "Listing"
-            )
-            or "/" not in line
-        ):
+        if not line or line.startswith("Listing"):
             continue
-
-        name = line.split(
-            "/",
-            1,
-        )[0].strip()
-
-        if not name:
-            continue
-
-        packages.append(
-            name
-        )
-
-    result[
-        "packages"
-    ] = packages
-
-    result[
-        "count"
-    ] = len(
-        packages
-    )
-
-    result[
-        "iulinux_count"
-    ] = sum(
-        1
-        for name in packages
-        if name.startswith(
-            "iulinux-"
-        )
-    )
-
+        match = re.match(r"^([a-z0-9][a-z0-9+.-]*(?::[a-z0-9-]+)?)/\S+\s+\S+", line)
+        if not match:
+            result["error"] = "Unrecognized APT update listing"
+            return result
+        packages.append(match.group(1))
+    result.update(available=True, packages=packages, count=len(packages),
+                  iulinux_count=sum(n.startswith("iulinux-") for n in packages))
     return result
 
 

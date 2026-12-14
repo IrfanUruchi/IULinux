@@ -1,10 +1,10 @@
 Package: iulinux-update
-Version: 0.1~alpha1-1
+Version: 0.1~alpha1-3
 Architecture: all
 Maintainer: IULinux Project
 Section: admin
 Priority: optional
 Depends: apt, iulinux-release
 Description: IULinux system update command
- Provides a thin IULinux interface over the standard APT update and
- full-upgrade workflow.
+ Provides a non-removal APT upgrade workflow with strict metadata refresh
+ and a separate advisory full-upgrade simulation.

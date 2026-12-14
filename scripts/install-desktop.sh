@@ -22,7 +22,8 @@ mapfile -t PACKAGES < <(
     sed \
         -e 's/[[:space:]]*#.*$//' \
         -e '/^[[:space:]]*$/d' \
-        "${PACKAGE_LIST}"
+        "${PACKAGE_LIST}" |
+        awk '!seen[$0]++'
 )
 
 if [[ "${#PACKAGES[@]}" -eq 0 ]]; then
@@ -87,21 +88,22 @@ echo "[IULinux] Installing KDE Plasma desktop..."
     apt-get install \
         -y \
         --no-install-recommends \
+        --no-remove \
         "${PACKAGES[@]}"
 
 echo
-echo "[IULinux] Removing superseded desktop applications..."
+echo "[IULinux] Checking removal of superseded desktop applications..."
 
-"${CHROOT_RUN}" \
-    /usr/bin/env \
-    DEBIAN_FRONTEND=noninteractive \
-    apt-get purge \
-        -y \
-        konsole \
-        konsole-kpart \
-        plasma-systemmonitor \
-        gnome-system-monitor \
-        gnome-terminal
+retired=(konsole konsole-kpart plasma-systemmonitor gnome-system-monitor gnome-terminal)
+# This is a fresh-image operation only. APT must not remove other packages
+# or install/reconfigure unexpected dependencies to satisfy the purge.
+plan="$("${CHROOT_RUN}" /usr/bin/env LC_ALL=C DEBIAN_FRONTEND=noninteractive \
+    apt-get -s -o APT::Get::AutomaticRemove=false purge "${retired[@]}")"
+printf '%s\n' "$plan"
+printf '%s\n' "$plan" | python3 -B "${PROJECT_ROOT}/scripts/check-retired-purge.py" "${retired[@]}"
+
+"${CHROOT_RUN}" /usr/bin/env LC_ALL=C DEBIAN_FRONTEND=noninteractive \
+    apt-get -o APT::Get::AutomaticRemove=false purge -y "${retired[@]}"
 
 echo
 echo "[IULinux] Selecting Ptyxis as the system terminal..."

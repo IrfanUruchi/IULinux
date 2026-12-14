@@ -23,6 +23,14 @@ rootfs="${src}/rootfs"
     exit 1
 }
 
+if [[ "${name}" == iulinux-desktop || "${name}" == iulinux-system ]] &&
+   [[ "$(realpath "${src}")" == "$(realpath "${PROJECT_ROOT}/packaging/${name}")" ]]; then
+    python3 -B "${PROJECT_ROOT}/scripts/check-desktop-deployment.py"
+    python3 -B "${PROJECT_ROOT}/scripts/check-package-ownership.py"
+fi
+
+python3 -B "${PROJECT_ROOT}/scripts/check-build-residue.py" --package-source "${src}"
+
 version="$(awk -F': *' '$1 == "Version" {print $2; exit}' "${control}")"
 arch="$(awk -F': *' '$1 == "Architecture" {print $2; exit}' "${control}")"
 
@@ -40,6 +48,9 @@ mkdir -p "${outdir}" "${stage}/DEBIAN"
 cp -a "${src}/DEBIAN/." "${stage}/DEBIAN/"
 cp -a "${rootfs}/." "${stage}/"
 
+# Never ship interpreter caches from development runs.
+find "${stage}" -type d -name __pycache__ -prune -exec rm -rf -- {} +
+find "${stage}" -type f \( -name '*.pyc' -o -name '*.pyo' -o -name '.gitkeep' \) -delete
 chmod -R go-w "${stage}"
 
 outfile="${outdir}/${name}_${version}_${arch}.deb"

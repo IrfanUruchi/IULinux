@@ -1,234 +1,91 @@
-// IULinux branded desktop wallpaper
-for (const desktop of desktops()) {
-    desktop.wallpaperPlugin = "org.kde.image";
-    desktop.currentConfigGroup = [
-        "Wallpaper",
-        "org.kde.image",
-        "General"
-    ];
+// IULinux default desktop: one native floating application dock.
+// This initializes new profiles only; never replaces existing user panels.
+(function () {
+    if (panels().length > 0) {
+        print("IULinux: existing panel layout preserved");
+        return;
+    }
 
-    desktop.writeConfig(
-        "Image",
-        "file:///usr/share/wallpapers/IULinux/contents/images/3840x2160.png"
-    );
-}
+    const prefix = "org.kde.plasma.";
+    function hasWidget(id) { return knownWidgetTypes.indexOf(id) !== -1; }
+    const launcherId = hasWidget(prefix + "kickoff") ? prefix + "kickoff" : prefix + "kicker";
+    const required = [launcherId, prefix + "icontasks", prefix + "systemtray", prefix + "digitalclock"];
+    for (const id of required) {
+        if (!hasWidget(id)) {
+            print("IULinux: cannot initialize dock; missing widget " + id);
+            return;
+        }
+    }
+    const created = [];
+    function widget(panel, id) {
+        const w = panel.addWidget(id);
+        if (!w) throw new Error("Cannot create widget " + id);
+        return w;
+    }
+    function screenWidth(index) {
+        if (!Number.isInteger(index) || index < 0 || index >= screenCount) return 0;
+        const geometry = screenGeometry(index);
+        const width = geometry ? Number(geometry.width) : 0;
+        return Number.isFinite(width) && width > 0 ? Math.floor(width) : 0;
+    }
+    function panel() {
+        const p = new Panel;
+        created.push(p);
+        p.location = "bottom";
+        p.alignment = "center";
+        p.hiding = "dodgewindows";
+        p.floating = true;
+        p.opacity = "opaque";
+        return p;
+    }
+    function addApps(dock) {
+        const launcher = widget(dock, launcherId);
+        launcher.writeConfig("icon", "iulinux");
+        launcher.globalShortcut = "Alt+F1";
+        const tasks = widget(dock, prefix + "icontasks");
+        tasks.currentConfigGroup = ["General"];
+        const launchers = [
+            "org.kde.dolphin.desktop",
+            "brave-browser.desktop",
+            "onlyoffice-desktopeditors.desktop",
+            "com.iulinux.AppStore.desktop",
+            "com.iulinux.Settings.desktop"
+        ].filter(function (id) { return applicationExists(id); });
+        tasks.writeConfig("launchers", launchers.map(function (id) {
+            return "applications:" + id;
+        }));
+    }
+    function addStatus(p) {
+        widget(p, prefix + "systemtray");
+        const clock = widget(p, prefix + "digitalclock");
+        clock.currentConfigGroup = ["Appearance"];
+        clock.writeConfig("showDate", false);
+        clock.writeConfig("showSeconds", 0);
+        clock.writeConfig("autoFontAndSize", true);
+    }
 
-// IULinux workstation dock
-//
-// One physical Plasma panel.
-//
-// Performance, applications and system status remain separate
-// logical sections, but share one baseline and one visibility state.
+    try {
+        const dock = panel();
+        const width = screenWidth(dock.screen);
+        // Unknown geometry is not a compact display. Prefer the native dock
+        // during startup; fill only when a small width is actually known.
+        dock.lengthMode = width > 0 && width < 900 ? "fill" : "fit";
+        dock.height = 42;
+        addApps(dock);
+        addStatus(dock);
+    } catch (e) {
+        // Roll back only panels allocated by this script, never existing ones.
+        for (const p of created.slice()) p.remove();
+        print("IULinux: dock initialization failed: " + e);
+        return;
+    }
 
-for (const oldPanel of panels()) {
-    oldPanel.remove();
-}
-
-const screenWidth = screenGeometry(0).width;
-
-const panelHeight =
-    screenWidth >= 1800 ? 48 :
-    screenWidth >= 1200 ? 44 :
-                          40;
-
-const panelThickness = Math.max(
-    36,
-    panelHeight - 4
-);
-
-const plasmaViews = new ConfigFile(
-    "plasmashellrc",
-    "PlasmaViews"
-);
-
-const panel = new Panel;
-
-panel.location = "bottom";
-panel.height = panelHeight;
-panel.alignment = "center";
-panel.lengthMode = "fill";
-panel.hiding = "dodgewindows";
-
-const panelView = new ConfigFile(
-    plasmaViews,
-    "Panel " + panel.id
-);
-
-panelView.writeEntry(
-    "floating",
-    "1"
-);
-
-const panelDefaults = new ConfigFile(
-    panelView,
-    "Defaults"
-);
-
-panelDefaults.writeEntry(
-    "thickness",
-    panelThickness
-);
-
-function addGap() {
-    const gap = panel.addWidget(
-        "org.kde.plasma.panelspacer"
-    );
-
-    gap.currentConfigGroup = [
-        "General"
-    ];
-
-    gap.writeConfig(
-        "expanding",
-        false
-    );
-
-    gap.writeConfig(
-        "length",
-        40
-    );
-
-    return gap;
-}
-
-
-function addExpandingEdgeSpacer() {
-    const spacer = panel.addWidget(
-        "org.kde.plasma.panelspacer"
-    );
-
-    spacer.currentConfigGroup = [
-        "General"
-    ];
-
-    spacer.writeConfig(
-        "expanding",
-        true
-    );
-
-    return spacer;
-}
-
-addExpandingEdgeSpacer();
-
-// Performance
-panel.addWidget(
-    "com.iulinux.performance"
-);
-
-addGap();
-
-
-// Applications
-const launcher = panel.addWidget(
-    "org.kde.plasma.kickoff"
-);
-
-launcher.writeConfig(
-    "icon",
-    "iulinux"
-);
-
-launcher.globalShortcut = "Alt+F1";
-
-const tasks = panel.addWidget(
-    "org.kde.plasma.icontasks"
-);
-
-tasks.currentConfigGroup = ["General"];
-
-tasks.writeConfig(
-    "launchers",
-    [
-        "applications:brave-browser.desktop",
-        "applications:com.iulinux.AppStore.desktop",
-        "applications:org.kde.dolphin.desktop",
-        "applications:org.gnome.Ptyxis.desktop",
-        "applications:com.iulinux.Settings.desktop"
-    ]
-);
-
-addGap();
-
-
-// System status
-panel.addWidget(
-    "org.kde.plasma.systemtray"
-);
-
-const clock = panel.addWidget(
-    "org.kde.plasma.digitalclock"
-);
-
-clock.currentConfigGroup = [
-    "Appearance"
-];
-
-clock.writeConfig(
-    "showDate",
-    false
-);
-
-clock.writeConfig(
-    "showSeconds",
-    0
-);
-
-clock.writeConfig(
-    "autoFontAndSize",
-    false
-);
-
-clock.writeConfig(
-    "fontSize",
-    9
-);
-
-
-// IULinux panel appearance controller.
-// QML applet only; optional upstream C++ plugin is not shipped.
-const colorizer = panel.addWidget(
-    "luisbocanegra.panel.colorizer"
-);
-
-colorizer.currentConfigGroup = ["General"];
-
-colorizer.writeConfig(
-    "isEnabled",
-    true
-);
-
-colorizer.writeConfig(
-    "hideWidget",
-    true
-);
-
-colorizer.writeConfig(
-    "islandsEnabled",
-    true
-);
-
-colorizer.writeConfig(
-    "islandSeparatorWidget",
-    "org.kde.plasma.panelspacer"
-);
-
-colorizer.writeConfig(
-    "islandSeparatorPairing",
-    false
-);
-
-colorizer.writeConfig(
-    "blacklistIslandSeparator",
-    true
-);
-
-colorizer.writeConfig(
-    "presetAutoloading",
-    JSON.stringify({
-        enabled: true,
-        normal: "/usr/share/plasma/plasmoids/luisbocanegra.panel.colorizer/contents/ui/presets/IULinux Dock"
-    })
-);
-
-addExpandingEdgeSpacer();
+    for (const desktop of desktops()) {
+        desktop.wallpaperPlugin = "org.kde.image";
+        desktop.currentConfigGroup = ["Wallpaper", "org.kde.image", "General"];
+        desktop.writeConfig("Image", "file:///usr/share/wallpapers/IULinux/");
+        // Native wallpaper package selects the closest aspect ratio and resolution.
+        desktop.writeConfig("FillMode", 2);
+        desktop.writeConfig("Color", "17,24,32");
+    }
+})();

@@ -178,7 +178,7 @@ def build_report():
 
     widget_style = read_config(
         "kdeglobals",
-        "General",
+        "KDE",
         "widgetStyle",
     )
 

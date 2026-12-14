@@ -1,0 +1,30 @@
+[Unit]
+Description=IULinux Smart AC/Battery Power Profile Automation
+Documentation=man:powerprofilesctl(1)
+# Provider readiness is established by the runtime ownership probe.
+# Ordering after PPD would create a cycle with multi-user.target.
+After=dbus.service
+ConditionPathExists=/sys/class/power_supply
+ConditionPathExists=!/etc/iulinux/power-coordinator.enabled
+
+[Service]
+Type=simple
+ExecStart=/usr/lib/iulinux/iulinux-power-automation daemon
+Restart=on-failure
+RestartSec=5s
+User=root
+Group=root
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

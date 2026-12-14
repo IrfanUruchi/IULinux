@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Window
 import QtQuick.Controls as Controls
 import QtQuick.Layouts
 import org.kde.kirigami as Kirigami
@@ -15,6 +16,24 @@ Kirigami.ApplicationWindow {
     title: "IULinux Settings"
 
     property int currentPage: iulinuxInitialPage
+    readonly property int monitoredPage: visible && visibility !== Window.Minimized
+        ? currentPage : -1
+
+    // Native KDE tools may change values while this window is inactive.
+    onActiveChanged: {
+        if (active && monitoredPage >= 0) systemBackend.refreshNativeSettings()
+    }
+
+    Connections {
+        target: root
+        function onMonitoredPageChanged() {
+            systemBackend.setActivePage(root.monitoredPage)
+        }
+        Component.onCompleted: {
+            systemBackend.setActivePage(root.monitoredPage)
+        }
+    }
+
 
     readonly property real pagePadding:
         Kirigami.Units.gridUnit * 1.5
@@ -46,7 +65,7 @@ Kirigami.ApplicationWindow {
 
     readonly property var sections: [
         ["Overview", "computer"],
-        ["Performance & Graphics", "speedometer"],
+        ["Graphics", "speedometer"],
         ["Display", "video-display"],
         ["Power & Battery", "battery"],
         ["Network & Bluetooth", "network-wireless"],
@@ -57,13 +76,15 @@ Kirigami.ApplicationWindow {
         ["Apps & Updates", "system-software-update"],
         ["Developer & Profiles", "applications-development"],
         ["Security", "security-high"],
-        ["About", "help-about"]
+        ["About", "help-about"],
+        ["System Health", "utilities-system-monitor"],
+        ["Configuration Recovery", "document-revert"]
     ]
 
     readonly property var navigationItems: [
         ["header", "SYSTEM", -1, ""],
         ["page", "Overview", 0, "computer"],
-        ["page", "Performance & Graphics", 1, "speedometer"],
+        ["page", "Graphics", 1, "speedometer"],
         ["page", "Display", 2, "video-display"],
         ["page", "Power & Battery", 3, "battery"],
 
@@ -80,6 +101,8 @@ Kirigami.ApplicationWindow {
         ["header", "IULINUX", -1, ""],
         ["page", "Developer & Profiles", 10, "applications-development"],
         ["page", "Security", 11, "security-high"],
+        ["page", "System Health", 13, "utilities-system-monitor"],
+        ["page", "Configuration Recovery", 14, "document-revert"],
         ["page", "About", 12, "help-about"]
     ]
 
@@ -170,7 +193,7 @@ Kirigami.ApplicationWindow {
 
         Rectangle {
             Layout.preferredWidth:
-                root.width >= 900 ? 240 : 190
+                root.width >= 900 ? 280 : 248
 
             Layout.fillHeight: true
 
@@ -280,6 +303,35 @@ Kirigami.ApplicationWindow {
                         }
                     }
                 }
+
+                Controls.Button {
+                    Layout.fillWidth: true
+                    text: "KDE System Settings"
+                    icon.name: "preferences-system"
+                    onClicked: systemBackend.openKdeSystemSettings()
+                }
+
+                Controls.Label {
+                    Layout.fillWidth: true
+                    text: "Advanced desktop configuration"
+                    wrapMode: Text.WordWrap
+                    opacity: 0.65
+                }
+
+                Controls.Label {
+                    Layout.fillWidth: true
+                    visible: systemBackend.kdeNavigationError.length > 0
+                    text: systemBackend.kdeNavigationError
+                    color: Kirigami.Theme.negativeTextColor
+                    wrapMode: Text.Wrap
+                }
+
+                Controls.Button {
+                    Layout.fillWidth: true
+                    visible: systemBackend.kdeNavigationError.length > 0
+                    text: "Dismiss message"
+                    onClicked: systemBackend.clearKdeNavigationError()
+                }
             }
         }
 
@@ -296,129 +348,247 @@ Kirigami.ApplicationWindow {
 
             currentIndex: root.currentPage
 
-            Pages.OverviewPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 0
+                sourceComponent: Component {
+                Pages.OverviewPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.PerformancePage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 1
+                sourceComponent: Component {
+                Pages.PerformancePage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
 
-                onOpenPowerBatteryRequested:
-                    root.currentPage = 3
+                    onOpenPowerBatteryRequested:
+                        root.currentPage = 3
+                }
+                }
             }
 
-            Pages.DisplayPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 2
+                sourceComponent: Component {
+                Pages.DisplayPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.PowerBatteryPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 3
+                sourceComponent: Component {
+                Pages.PowerBatteryPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.NetworkBluetoothPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 4
+                sourceComponent: Component {
+                Pages.NetworkBluetoothPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.AudioPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 5
+                sourceComponent: Component {
+                Pages.AudioPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.AppearanceDesktopPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 6
+                sourceComponent: Component {
+                Pages.AppearanceDesktopPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.InputPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 7
+                sourceComponent: Component {
+                Pages.InputPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.StoragePage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 8
+                sourceComponent: Component {
+                Pages.StoragePage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.AppsUpdatesPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 9
+                sourceComponent: Component {
+                Pages.AppsUpdatesPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend: systemBackend
-                pagePadding: root.pagePadding
-                windowWidth: root.width
+                    backend: systemBackend
+                    pagePadding: root.pagePadding
+                    windowWidth: root.width
+                }
+                }
             }
 
-            Pages.ProfilesPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 10
+                sourceComponent: Component {
+                Pages.ProfilesPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend:
-                    systemBackend
+                    backend:
+                        systemBackend
 
-                pagePadding:
-                    root.pagePadding
+                    pagePadding:
+                        root.pagePadding
+                }
+                }
             }
 
-            Pages.SecurityPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 11
+                sourceComponent: Component {
+                Pages.SecurityPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                pagePadding: root.pagePadding
+                    pagePadding: root.pagePadding
 
-                onOpenAppsUpdatesRequested:
-                    root.currentPage = 9
+                    onOpenAppsUpdatesRequested:
+                        root.currentPage = 9
+                }
+                }
             }
 
-            Pages.AboutPage {
+            Loader {
                 Layout.fillWidth: true
                 Layout.fillHeight: true
+                active: root.currentPage === 12
+                sourceComponent: Component {
+                Pages.AboutPage {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
 
-                backend:
-                    systemBackend
+                    backend:
+                        systemBackend
 
-                pagePadding:
-                    root.pagePadding
+                    pagePadding:
+                        root.pagePadding
+                }
+                }
+            }
+
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                active: root.currentPage === 13
+                sourceComponent: Component {
+                    Pages.SystemHealthPage {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        backend: systemBackend
+                        pagePadding: root.pagePadding
+                    }
+                }
+            }
+            Loader {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                active: root.currentPage === 14
+                sourceComponent: Component {
+                    Pages.AppearanceBackupPage {
+                        Layout.fillWidth: true
+                        Layout.fillHeight: true
+                        backend: systemBackend
+                        pagePadding: root.pagePadding
+                    }
+                }
             }
         }
     }

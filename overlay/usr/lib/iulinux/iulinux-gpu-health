@@ -1,0 +1,133 @@
+#!/usr/bin/python3
+"""Read-only IULinux GPU health. Never changes drivers or GPU selection."""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+INVENTORY = Path('/usr/lib/iulinux/iulinux-gpu-inventory')
+
+def run(argv, timeout=7):
+    if not shutil.which(argv[0]):
+        return {'status': 'tool-missing', 'exit_code': None, 'output': ''}
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
+        return {'status': 'ok' if p.returncode == 0 else 'failed',
+                'exit_code': p.returncode, 'output': p.stdout[:60000],
+                'error': p.stderr[:2000] if p.returncode else ''}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'status': 'failed', 'exit_code': None, 'output': '', 'error': str(exc)[:500]}
+
+def parse_vulkan(output):
+    """Parse vulkaninfo --summary GPU sections without leaking fields across GPUs.
+
+    Vulkan summary prints properties before deviceName, so splitting on
+    deviceName incorrectly associates deviceType with the prior GPU.
+    """
+    blocks = []
+    current = None
+    for line in output.splitlines():
+        if re.match(r'^\s*GPU\s*[0-9]+\s*:', line, re.IGNORECASE):
+            if current is not None:
+                blocks.append(current)
+            current = {}
+            continue
+        if current is None:
+            continue
+        m = re.match(r'^\s*(deviceName|deviceType|driverName|apiVersion)\s*=\s*(.*?)\s*$', line)
+        if m:
+            k, v = m.groups()
+            current[k] = v
+    if current is not None:
+        blocks.append(current)
+    entries = []
+    for entry in blocks:
+        if not entry.get('deviceName'):
+            continue
+        kind = entry.get('deviceType')
+        entry['software_renderer'] = kind == 'PHYSICAL_DEVICE_TYPE_CPU' if kind else None
+        entries.append(entry)
+    return entries
+
+def normalize_pci(value):
+    value = value.strip().lower()
+    # nvidia-smi reports e.g. 00000000:02:00.0; sysfs uses 0000:02:00.0
+    m = re.fullmatch(r'([0-9a-f]{4,8}):([0-9a-f]{2}:[0-9a-f]{2}\.[0-7])', value)
+    if not m:
+        return None
+    return m.group(1)[-4:] + ':' + m.group(2)
+
+def parse_nvidia(output):
+    out=[]
+    for line in output.splitlines():
+        parts=[p.strip() for p in line.split(',')]
+        if len(parts)<4:
+            continue
+        bus=normalize_pci(parts[0])
+        if bus:
+            out.append({'pci_address': bus, 'name': parts[1], 'driver_version': parts[2], 'memory_total_mib': parts[3]})
+    return out
+
+def health(base, vulkan, nvidia, active=False):
+    vlist = parse_vulkan(vulkan.get('output', '')) if vulkan['status']=='ok' else []
+    nlist = parse_nvidia(nvidia.get('output','')) if nvidia['status']=='ok' else []
+    nmap={n['pci_address']:n for n in nlist}
+    devices=[]
+    for d in base['devices']:
+        driver=d['kernel_driver']
+        vendor=d['vendor']
+        n=nmap.get(d['pci_address']) if vendor=='NVIDIA' else None
+        # Health is per PCI GPU; Vulkan devices remain unassigned until
+        # a Vulkan PCI bus identifier can be reliably obtained.
+        devices.append({**d,
+          'driver_bound': bool(driver),
+          'drm_render_node_present': bool(d['render_nodes']),
+          'render_node_accessible': bool(d['accessible_render_nodes']),
+          'nvidia_smi_device': n,
+          'nvidia_management_verified': bool(n),
+          'cuda_compute_verified': False,
+          'rocm_compute_verified': False,
+          'vulkan_per_gpu_verified': False})
+    return {
+      'schema_version': 2, 'read_only': True,
+      'probe_mode': 'active' if active else 'passive',
+      'gpu_count': base['gpu_count'], 'topology': base['topology'],
+      'devices': devices,
+      'vulkan': {'probe_status': vulkan['status'], 'devices':vlist,
+                 'hardware_device_count':sum(x['software_renderer'] is False for x in vlist) if vulkan['status']=='ok' else None,
+                 'per_pci_mapping_verified': False},
+      'nvidia': {'probe_status': nvidia['status'], 'devices':nlist},
+      'notes': [
+         'Vulkan devices are not matched to PCI GPUs without a reliable PCI identifier.',
+         'NVIDIA-SMI visibility is not proof that CUDA kernels or LLM inference execute.',
+         'ROCm availability and compute execution are not tested.',
+         'GPU roles, drivers and firmware are never modified by this command.',
+         'Active probes can wake sleeping GPUs; passive inventory does not launch them.'
+      ]}
+
+def collect(base, active=False):
+    skipped = {'status': 'not-requested', 'exit_code': None, 'output': ''}
+    v = run(['vulkaninfo', '--summary']) if active and base['devices'] else skipped
+    n = run(['nvidia-smi', '--query-gpu=pci.bus_id,name,driver_version,memory.total',
+             '--format=csv,noheader,nounits']) if active and any(
+                 d['vendor'] == 'NVIDIA' and d['kernel_driver'] == 'nvidia'
+                 for d in base['devices']) else skipped
+    return health(base, v, n, active=active)
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--active', action='store_true', help='Run Vulkan and NVIDIA probes; may wake GPUs')
+    args = parser.parse_args()
+    loader=importlib.machinery.SourceFileLoader('iulinux_inventory', str(INVENTORY))
+    spec=importlib.util.spec_from_loader(loader.name,loader)
+    mod=importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    base=mod.inventory()
+    print(json.dumps(collect(base, active=args.active), indent=2))
+
+if __name__=='__main__':
+    main()

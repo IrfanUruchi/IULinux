@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+"""Read-only PCI GPU/DRM inventory. Does not configure GPU roles or drivers."""
+import json
+import os
+import re
+from pathlib import Path
+
+VENDORS = {'0x8086': 'Intel', '0x1002': 'AMD', '0x10de': 'NVIDIA', '0x1af4': 'VirtIO'}
+
+def read(path):
+    try:
+        return Path(path).read_text().strip()
+    except OSError:
+        return None
+
+def runtime_state(dev):
+    # Runtime PM state is kernel bookkeeping, not a live utilization query.
+    status = read(dev / 'power/runtime_status')
+    return status if status in {'active', 'suspended', 'suspending', 'resuming', 'unsupported', 'error'} else 'unknown'
+
+def inventory(sysroot=Path('/sys'), devroot=Path('/dev')):
+    sysroot, devroot = Path(sysroot), Path(devroot)
+    drm_map = {}
+    drm_root = sysroot / 'class/drm'
+    for entry in sorted(drm_root.glob('*')):
+        name = entry.name
+        if not (name.startswith('card') and name[4:].isdigit()) and not (name.startswith('renderD') and name[7:].isdigit()):
+            continue
+        link = entry / 'device'
+        if not link.exists():
+            continue
+        real = link.resolve()
+        pci = real.name
+        if ':' not in pci or '.' not in pci:
+            continue
+        drm_map.setdefault(pci, {'cards': [], 'render_nodes': []})
+        category = 'cards' if name.startswith('card') else 'render_nodes'
+        drm_map[pci][category].append(name)
+    gpus = []
+    for dev in sorted((sysroot / 'bus/pci/devices').glob('*')):
+        cls = read(dev / 'class')
+        if cls is None or not re.fullmatch(r'0x03[0-9a-f]{4}', cls.lower()):
+            continue
+        vendor_id = (read(dev / 'vendor') or '').lower()
+        driver_link = dev / 'driver'
+        driver = driver_link.resolve().name if driver_link.is_symlink() else None
+        pci = dev.name
+        nodes = drm_map.get(pci, {'cards': [], 'render_nodes': []})
+        gpus.append({
+            'pci_address': pci,
+            'vendor': VENDORS.get(vendor_id, 'Unknown'),
+            'vendor_id': vendor_id,
+            'device_id': (read(dev / 'device') or '').lower(),
+            'pci_class': cls,
+            'kernel_driver': driver,
+            'boot_vga': read(dev / 'boot_vga') == '1',
+            'runtime_pm_status': runtime_state(dev),
+            'drm_cards': nodes['cards'],
+            'render_nodes': nodes['render_nodes'],
+            'accessible_render_nodes': [n for n in nodes['render_nodes'] if os.access(devroot / 'dri' / n, os.R_OK | os.W_OK)],
+        })
+    vendors = {g['vendor'] for g in gpus}
+    mixed = 'AMD' in vendors and 'NVIDIA' in vendors
+    return {
+        'schema_version': 1,
+        'read_only': True,
+        'gpu_count': len(gpus),
+        'topology': 'amd-nvidia-mixed' if mixed else ('multiple-gpus' if len(gpus)>1 else ('single-gpu' if gpus else 'no-gpu-detected')),
+        'devices': gpus,
+        'notes': [
+            'PCI boot_vga is firmware boot preference, not proof of active desktop rendering.',
+            'Runtime PM status is not proof of GPU utilization or electrical power state.',
+            'DRM and driver detection do not prove Vulkan, CUDA, ROCm, or AI inference availability.',
+            'Graphics mode switching and GPU role assignment are not performed.'
+        ]
+    }
+
+if __name__ == '__main__':
+    print(json.dumps(inventory(), indent=2))

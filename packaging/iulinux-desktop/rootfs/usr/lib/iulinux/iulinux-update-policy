@@ -1,0 +1,232 @@
+#!/usr/bin/python3 -I
+"""Manage only IULinux's opt-in APT policy fragment; never run a package transaction."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+CONFIG = Path('/etc/apt/apt.conf.d/99-iulinux-update-policy')
+HEADER = '// IULinux managed update policy v1\n'
+PREFIX = 'Unattended-Upgrade::'
+GUARDS = {PREFIX + k: v for k, v in {
+    'Automatic-Reboot': 'false', 'Remove-Unused-Dependencies': 'false',
+    'Remove-New-Unused-Dependencies': 'false', 'Remove-Unused-Kernel-Packages': 'false',
+    'OnlyOnACPower': 'true', 'MinBatteryLevel': 'ac-only',
+    'Skip-Updates-On-Metered-Connections': 'true', 'MinimalSteps': 'true',
+    'InstallOnShutdown': 'false', 'AutoFixInterruptedDpkg': 'false',
+}.items()}
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C'}
+
+
+def release():
+    data = {}
+    for line in Path('/etc/os-release').read_text().splitlines():
+        key, sep, value = line.partition('=')
+        if sep:
+            data[key] = value.strip('"\'')
+    codename = data.get('UBUNTU_CODENAME', '')
+    if data.get('ID') != 'iulinux' or not re.fullmatch('[a-z][a-z0-9-]{0,39}', codename):
+        raise ValueError('Supported IULinux Ubuntu base could not be established')
+    return codename
+
+
+def origins(codename):
+    return [f'Ubuntu:{codename}-security', f'UbuntuESMApps:{codename}-apps-security',
+            f'UbuntuESM:{codename}-infra-security']
+
+
+def settings(mode):
+    if mode not in ('manual', 'security'):
+        raise ValueError('Invalid update mode')
+    return {'APT::Periodic::Enable': '1', 'APT::Periodic::Update-Package-Lists': '1',
+            'APT::Periodic::Unattended-Upgrade': '1' if mode == 'security' else '0', **GUARDS}
+
+
+def render(mode, codename):
+    if not re.fullmatch('[a-z][a-z0-9-]{0,39}', codename):
+        raise ValueError('Invalid Ubuntu codename')
+    lines = [HEADER.rstrip(), '// mode: ' + mode]
+    lines += [f'{k} "{v}";' for k, v in settings(mode).items()]
+    for key in ('Allowed-Origins', 'Origins-Pattern'):
+        lines.append(f'#clear {PREFIX}{key};')
+    lines.append(PREFIX + 'Allowed-Origins {')
+    lines += [f'  "{origin}";' for origin in origins(codename)]
+    lines.append('};')
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def run(*args):
+    return subprocess.run(args, env=ENV, capture_output=True, text=True, timeout=5, check=True).stdout
+
+
+def parse_dump(output):
+    values = {}
+    for line in output.splitlines():
+        match = re.fullmatch(r'([^\s]+) "(.*)";', line.strip())
+        if match:
+            values.setdefault(match[1].lower(), []).append(match[2])
+    return values
+
+
+def apt_values():
+    return parse_dump(run('/usr/bin/apt-config', 'dump'))
+
+
+def scalar(values, key):
+    found = values.get(key.lower(), [])
+    return found[0] if len(found) == 1 else None
+
+
+def effective_matches(values, mode, codename):
+    if any(scalar(values, key) != value for key, value in settings(mode).items()):
+        return False
+    for key in ('APT::Get::AllowUnauthenticated', 'Acquire::AllowInsecureRepositories',
+                'Acquire::AllowDowngradeToInsecureRepositories'):
+        if values.get(key.lower(), []) not in ([], ['0'], ['false'], ['no'], ['off']):
+            return False
+    for name in ('Allowed-Origins', 'Origins-Pattern'):
+        key = (PREFIX + name).lower()
+        # Reject nonempty scalar and any named/nested entries, not just extra list items.
+        if values.get(key, []) not in ([], ['']):
+            return False
+        if any(k.startswith(key + '::') and k != key + '::' for k in values):
+            return False
+        expected = sorted(origins(codename)) if name == 'Allowed-Origins' else []
+        if sorted(values.get(key + '::', [])) != expected:
+            return False
+    return True
+
+
+def read_fragment(path=CONFIG):
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022 or st.st_size > 16384:
+        raise ValueError('Unsafe or unexpected managed APT fragment')
+    return path.read_bytes()
+
+
+def managed_mode(raw, codename):
+    if raw is None:
+        return 'unmanaged'
+    for mode in ('manual', 'security'):
+        if raw == render(mode, codename):
+            return mode
+    return 'external'
+
+
+def unit_state(unit):
+    try:
+        output = run('/usr/bin/systemctl', 'show', unit, '--property=LoadState,ActiveState')
+        return dict(line.split('=', 1) for line in output.splitlines() if '=' in line)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+
+
+def report():
+    result = {'available': False, 'mode': 'unknown', 'effective_matches': False,
+              'native_periodic_install': None, 'scheduler_ready': False,
+              'transaction_active': None, 'reboot_required': Path('/run/reboot-required').exists(),
+              'error': ''}
+    try:
+        codename = release()
+        raw = read_fragment()
+        mode = managed_mode(raw, codename)
+        values = apt_values()
+        result['mode'] = mode
+        result['native_periodic_install'] = scalar(values, 'APT::Periodic::Unattended-Upgrade')
+        result['effective_matches'] = mode in ('manual', 'security') and effective_matches(values, mode, codename)
+        timers = [unit_state(x) for x in ('apt-daily.timer', 'apt-daily-upgrade.timer')]
+        result['scheduler_ready'] = all(s.get('LoadState') == 'loaded' and s.get('ActiveState') == 'active' for s in timers)
+        services = [unit_state(x) for x in ('apt-daily.service', 'apt-daily-upgrade.service')]
+        result['transaction_active'] = (any(s.get('ActiveState') in ('active', 'activating', 'deactivating', 'reloading') for s in services)
+                                        if all(s.get('LoadState') == 'loaded' and 'ActiveState' in s for s in services) else None)
+        result['available'] = os.access('/usr/bin/unattended-upgrade', os.X_OK) and mode != 'external'
+        if not result['available']:
+            result['error'] = 'Unattended-upgrades unavailable or managed policy externally modified'
+        elif mode in ('manual', 'security') and not result['effective_matches']:
+            result['error'] = 'Effective APT settings differ from the saved policy; inspect local APT overrides'
+        elif mode == 'security' and not result['scheduler_ready']:
+            result['error'] = 'Saved security policy is not scheduled: native APT timers are inactive or unavailable'
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        result['error'] = str(exc)
+    return result
+
+
+def atomic_write(path, data, dirfd):
+    fd, name = tempfile.mkstemp(prefix='.iulinux-update-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            os.fchmod(stream.fileno(), 0o644)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        os.fsync(dirfd)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def configure(mode):
+    if os.geteuid() != 0:
+        raise ValueError('Administrator authorization required')
+    codename = release()
+    payload = render(mode, codename)
+    if not os.access('/usr/bin/unattended-upgrade', os.X_OK):
+        raise ValueError('Install unattended-upgrades before managing this policy')
+    # No host-package operations; lock only the IULinux policy write, not dpkg locks.
+    dirfd = os.open(CONFIG.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(dirfd)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise ValueError('APT configuration directory is not protected')
+        fcntl.flock(dirfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        old = read_fragment(CONFIG)
+        if managed_mode(old, codename) == 'external':
+            raise ValueError('Existing fragment was changed outside IULinux; administrator review required')
+        # Do not interrupt a running native update. Changes affect future runs only.
+        for unit in ('apt-daily.service', 'apt-daily-upgrade.service'):
+            s = unit_state(unit)
+            if s.get('LoadState') != 'loaded' or s.get('ActiveState') not in ('inactive', 'failed'):
+                raise ValueError('APT scheduled job is running or cannot be inspected; retry later')
+        try:
+            atomic_write(CONFIG, payload, dirfd)
+            if not effective_matches(apt_values(), mode, codename):
+                raise ValueError('Conflicting effective APT policy; change rolled back')
+        except Exception:
+            if old is None:
+                CONFIG.unlink(missing_ok=True)
+                os.fsync(dirfd)
+            else:
+                atomic_write(CONFIG, old, dirfd)
+            raise
+    finally:
+        os.close(dirfd)
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ['status']:
+        print(json.dumps(report(), sort_keys=True))
+        return 0
+    if len(args) != 2 or args[0] != 'set' or args[1] not in ('manual', 'security'):
+        print('Usage: iulinux-update-policy status | set manual|security', file=sys.stderr)
+        return 2
+    try:
+        configure(args[1])
+        print('Update policy saved; changes apply to future scheduled runs')
+        return 0
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

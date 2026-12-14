@@ -1,0 +1,256 @@
+#!/usr/bin/python3 -I
+"""Migrate the exact historical official IULinux APT source.
+
+Never change foreign dpkg architectures, authentication policy,
+third-party repositories or customized IULinux source definitions.
+"""
+
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+URI = "https://irfanuruchi.github.io/iulinux-archive"
+KEY = "/usr/share/keyrings/iulinux-archive-keyring.gpg"
+SUITE = "resolute-alpha"
+
+LEGACY = "iulinux.list"
+CANONICAL = "iulinux.sources"
+BACKUP = "iulinux.list.save"
+
+MAX_BYTES = 16384
+
+
+def read_regular(path, owner):
+    try:
+        fd = os.open(
+            path,
+            os.O_RDONLY | os.O_NOFOLLOW |
+            os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+    except FileNotFoundError:
+        return None
+
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != owner
+            or info.st_nlink != 1
+            or info.st_mode & 0o022
+            or info.st_size > MAX_BYTES
+        ):
+            raise ValueError("Unsafe source file: " + str(path))
+
+        data = stream.read(MAX_BYTES + 1)
+
+    if len(data) > MAX_BYTES:
+        raise ValueError("Oversized source file")
+
+    return data.decode("utf-8")
+
+
+def official_legacy(text):
+    if text is None:
+        return False
+
+    return text.strip().split() in (
+        [
+            "deb", "[signed-by=" + KEY + "]",
+            URI, SUITE, "main",
+        ],
+        [
+            "deb", "[signed-by=" + KEY + "]",
+            URI + "/", SUITE, "main",
+        ],
+    )
+
+
+def canonical_text(architecture):
+    return (
+        "Types: deb\n"
+        f"URIs: {URI}/\n"
+        f"Suites: {SUITE}\n"
+        "Components: main\n"
+        f"Architectures: {architecture}\n"
+        f"Signed-By: {KEY}\n"
+    )
+
+
+def official_canonical(text, architecture):
+    if text is None:
+        return False
+
+    fields = {}
+
+    for line in text.strip().splitlines():
+        if ":" not in line:
+            return False
+
+        key, value = line.split(":", 1)
+        key = key.strip().lower()
+
+        if key in fields:
+            return False
+
+        fields[key] = value.strip()
+
+    return fields in (
+        {
+            "types": "deb",
+            "uris": URI + "/",
+            "suites": SUITE,
+            "components": "main",
+            "architectures": architecture,
+            "signed-by": KEY,
+        },
+        {
+            "types": "deb",
+            "uris": URI,
+            "suites": SUITE,
+            "components": "main",
+            "architectures": architecture,
+            "signed-by": KEY,
+        },
+    )
+
+
+def sync_directory(directory):
+    fd = os.open(
+        directory,
+        os.O_RDONLY | os.O_DIRECTORY |
+        os.O_NOFOLLOW | os.O_CLOEXEC,
+    )
+
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def create_canonical(directory, architecture):
+    fd, name = tempfile.mkstemp(
+        prefix=".iulinux-source-",
+        dir=directory,
+    )
+
+    temporary = Path(name)
+
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            os.fchmod(stream.fileno(), 0o644)
+            stream.write(canonical_text(architecture))
+            stream.flush()
+            os.fsync(stream.fileno())
+
+        # Publish without overwriting an existing source.
+        os.link(temporary, directory / CANONICAL)
+
+    finally:
+        temporary.unlink(missing_ok=True)
+
+    sync_directory(directory)
+
+
+def migrate(directory, owner, architecture):
+    directory = Path(directory)
+
+    # ARM64 publication is a separate release gate.
+    # Do not select an architecture not yet in the archive.
+    if architecture != "amd64":
+        return "unsupported-archive-architecture"
+
+    info = directory.lstat()
+
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != owner
+        or info.st_mode & 0o022
+    ):
+        raise ValueError("Unsafe APT source directory")
+
+    legacy = directory / LEGACY
+    canonical = directory / CANONICAL
+    backup = directory / BACKUP
+
+    old = read_regular(legacy, owner)
+
+    if old is None:
+        return "no-legacy-source"
+
+    if not official_legacy(old):
+        return "custom-legacy-preserved"
+
+    if os.path.lexists(backup):
+        return "existing-backup-preserved"
+
+    current = read_regular(canonical, owner)
+
+    if current is None:
+        # The exact official legacy source demonstrates
+        # that this repository was already configured.
+        create_canonical(directory, architecture)
+        current = read_regular(canonical, owner)
+
+    if not official_canonical(current, architecture):
+        return "custom-canonical-preserved"
+
+    # Both names are inside the protected APT directory.
+    # Preserve the complete legacy file for recovery.
+    os.rename(legacy, backup)
+    sync_directory(directory)
+
+    return "migrated"
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] != "configure":
+        return 0
+
+    if os.geteuid() != 0:
+        return 77
+
+    architecture = subprocess.check_output(
+        ["/usr/bin/dpkg", "--print-architecture"],
+        text=True,
+        timeout=10,
+        env={
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "LC_ALL": "C",
+        },
+    ).strip()
+
+    try:
+        result = migrate(
+            "/etc/apt/sources.list.d",
+            0,
+            architecture,
+        )
+    except (OSError, ValueError) as exc:
+        print(
+            "IULinux repository migration requires review:",
+            exc,
+            file=sys.stderr,
+        )
+        return 1
+
+    print("IULinux repository migration:", result)
+
+    if result not in (
+        "migrated", "no-legacy-source"
+    ):
+        print(
+            "IULinux: existing repository configuration "
+            "preserved; review may be required.",
+            file=sys.stderr,
+        )
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

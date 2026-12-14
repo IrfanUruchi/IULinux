@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 path = (Path(sys.argv[1]) if len(sys.argv) > 1 else
-        Path(__file__).resolve().parents[1] / 'overlay/usr/lib/iulinux/appstore/packagekit_apply.py')
+        Path(__file__).resolve().parents[1] / 'packaging/iulinux-desktop/rootfs/usr/lib/iulinux/appstore/packagekit_apply.py')
 source = path.read_text()
 tree = ast.parse(source)
 functions = {n.name:n for n in tree.body if isinstance(n, ast.FunctionDef)}
@@ -34,6 +34,8 @@ class FakeTx:
             self.cancel_count += 1
             if callback: callback(self, object())
         elif name in ('InstallPackages','RemovePackages'):
+            assert args[1][0] == (2 if name == "InstallPackages" else 0)
+            if name == "RemovePackages": assert args[1][2:] == (False, False)
             self.worker_cb = callback
             self.worker_name = name
         else: raise AssertionError(name)
@@ -109,7 +111,7 @@ def run(scenario, action='install'):
     events = []
     ns = dict(Gio=gio, GLib=glib, os=FakeOS(), SERVICE='org.freedesktop.PackageKit',
               ROOT='/org/freedesktop/PackageKit', TRANSACTION='org.freedesktop.PackageKit.Transaction',
-              SUCCESS=1, emit=lambda k, **kw: events.append((k,kw)))
+              SUCCESS=1, ONLY_TRUSTED=2, emit=lambda k, **kw: events.append((k,kw)))
     exec(compile(ast.fix_missing_locations(subset), str(path), 'exec'), ns)
     try:
         ns['run_transaction'](action, 'hello;2.10;amd64;ubuntu-main')

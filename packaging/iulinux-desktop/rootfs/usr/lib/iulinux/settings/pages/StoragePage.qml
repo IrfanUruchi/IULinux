@@ -259,7 +259,7 @@ Components.SettingsPage {
             }
         }
 
-        Controls.ProgressBar {
+        IULinuxProgressBar {
             Layout.fillWidth: true
 
             from:

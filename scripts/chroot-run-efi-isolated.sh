@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installer package operations only. Keep the builder's EFI/NVRAM and block
+# Offline build operations. Keep the builder's EFI/NVRAM and block
 # devices out of the target chroot. No host mount propagation.
 set -Eeuo pipefail
 
@@ -78,7 +78,21 @@ if [[ -e "$ROOTFS_DIR/sys/firmware/efi/efivars" ||
     exit 1
 fi
 
+# Prevent service starts during offline package configuration. Build stages
+# that already supply policy-rc.d retain responsibility for that file.
+policy="$ROOTFS_DIR/usr/sbin/policy-rc.d"
+if [[ -L "$policy" ]]; then
+    echo "[FAIL] Symlinked policy-rc.d; refusing" >&2
+    exit 1
+fi
+if [[ ! -e "$policy" ]]; then
+    (umask 022; set -o noclobber; printf "#!/bin/sh\nexit 101\n" > "$policy")
+    trap '\''rm -f -- "$policy"'\'' EXIT
+    chmod 0755 "$policy"
+fi
+
 chroot "$ROOTFS_DIR" /usr/bin/env \
+    IULINUX_OFFLINE_BUILD=1 \
     HOME=/root LANG=C.UTF-8 LC_ALL=C.UTF-8 \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     "$@"

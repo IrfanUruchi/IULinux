@@ -157,6 +157,9 @@ class CatalogBackend(QObject):
         # search has already been requested.
         if pending is None:
             if error:
+                self._results = json.dumps({"schema_version": 1, "results": [], "count": 0,
+                                            "installed_state_available": False})
+                self.resultsChanged.emit()
                 self._set_status(error)
             else:
                 self._results = json.dumps(
@@ -298,6 +301,7 @@ class PackageTransactionBackend(QObject):
         self._process.finished.connect(self._on_finished)
         self._process.errorOccurred.connect(self._on_error)
         self._done = False
+        self._terminal = None
         self._can_cancel = False
         self._cancel_requested = False
         self._overflowed = False
@@ -351,10 +355,11 @@ class PackageTransactionBackend(QObject):
             return
         if (action not in ('install', 'remove') or not isinstance(package, str)
                 or not re.fullmatch(r'[a-z0-9][a-z0-9+.-]{0,119}', package)
-                or not isinstance(preview_json, str) or len(preview_json) > 100000):
+                or not isinstance(preview_json, str) or len(preview_json.encode('utf-8')) > 100000):
             self._publish({'kind':'done','success':False,'text':'Invalid transaction request'})
             return
         self._done = False
+        self._terminal = None
         self._can_cancel = False
         self._cancel_requested = False
         self._overflowed = False
@@ -389,16 +394,22 @@ class PackageTransactionBackend(QObject):
                     continue
                 if data.get('kind') == 'done':
                     self._done = True
+                    self._terminal = data
                     self._can_cancel = False
                     self.busyChanged.emit()
+                    continue  # publish terminal result only once the worker exits
                 self._publish(data)
             except (ValueError, TypeError):
                 pass
 
     def _on_finished(self, code, status):
         self._on_output()
-        if (not self._done or self._overflowed or code != 0
-                or status != QProcess.ExitStatus.NormalExit):
+        if (self._done and not self._overflowed and self._terminal is not None
+                and status == QProcess.ExitStatus.NormalExit
+                and ((code == 0 and self._terminal.get('success') is True)
+                     or (code != 0 and self._terminal.get('success') is False))):
+            self._publish(self._terminal)
+        else:
             stderr = bytes(self._process.readAllStandardError()).decode('utf-8', errors='replace')
             self._publish({'kind':'done','success':False,
                            'text':(stderr.strip() or 'Package operation was interrupted; verify installed state')[:700]})

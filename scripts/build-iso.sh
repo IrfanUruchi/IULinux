@@ -47,6 +47,8 @@ for command in mksquashfs grub-mkrescue xorriso; do
 done
 
 "${PROJECT_ROOT}/tests/test-rootfs-identity.sh"
+python3 -B "${PROJECT_ROOT}/scripts/check-desktop-deployment.py" --rootfs
+sudo python3 -B "${PROJECT_ROOT}/scripts/check-package-ownership.py" --rootfs
 "${PROJECT_ROOT}/tests/test-package-consistency.sh"
 "${PROJECT_ROOT}/tests/test-base-system.sh"
 "${PROJECT_ROOT}/tests/test-desktop.sh"
@@ -126,7 +128,7 @@ sudo du \
     > "${ISO_ROOT}/casper/filesystem.size"
 
 cat > "${ISO_ROOT}/.disk/info" <<INFO
-IULinux ${IULINUX_VERSION} ${TARGET_ARCH} Development Live
+IULinux ${IULINUX_VERSION} ${TARGET_ARCH} Live
 INFO
 
 echo "[IULinux] Verifying rootfs mount hygiene..."

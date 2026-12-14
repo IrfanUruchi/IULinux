@@ -1,0 +1,283 @@
+#!/usr/bin/python3
+"""IULinux per-application graphics GPU launcher.
+
+Uses switcheroo-control. Does not change the system's default
+GPU, firmware mode, kernel driver, or compute-device selection.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+
+def fail(message):
+    print("IULinux GPU Launcher: " + message, file=sys.stderr)
+    raise SystemExit(1)
+
+
+def detected_gpus():
+    executable = shutil.which("switcherooctl")
+    if not executable:
+        fail("switcherooctl is not installed.")
+
+    try:
+        result = subprocess.run(
+            [executable, "list"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail(f"GPU discovery failed: {exc}")
+
+    if result.returncode:
+        fail(
+            result.stderr.strip()
+            or "switcheroo-control could not enumerate GPUs."
+        )
+
+    devices = []
+    current = None
+
+    for line in result.stdout.splitlines():
+        match = re.match(
+            r"^\s*Device:\s*(\d+)\s*$", line
+        )
+
+        if match:
+            current = {
+                "index": int(match.group(1)),
+                "name": "Unknown GPU",
+                "default": None,
+                "environment": "",
+            }
+            devices.append(current)
+            continue
+
+        if current is None:
+            continue
+
+        field = re.match(
+            r"^\s*(Name|Default|Environment):\s*(.*?)\s*$",
+            line,
+            re.IGNORECASE,
+        )
+
+        if not field:
+            continue
+
+        key, value = field.groups()
+        key = key.lower()
+
+        if key == "name":
+            current["name"] = value
+        elif key == "default":
+            current["default"] = value.lower() == "yes"
+        elif key == "environment":
+            current["environment"] = value
+
+    if not devices:
+        fail("No GPU devices were returned by switcheroo-control.")
+
+    return devices
+
+
+
+def registered_applications():
+    """Return visible registered desktop applications."""
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        from gi.repository import Gio
+    except (ImportError, ValueError) as exc:
+        fail(f"GIO application discovery unavailable: {exc}")
+
+    found = {}
+
+    for app in Gio.AppInfo.get_all():
+        try:
+            app_id = app.get_id()
+            if not app_id or not app_id.endswith(".desktop"):
+                continue
+            if not app.should_show():
+                continue
+
+            label = (
+                app.get_display_name()
+                or app.get_name()
+                or ""
+            ).strip()
+
+            if not label:
+                continue
+
+            found.setdefault(app_id, (label, app))
+        except Exception:
+            continue
+
+    return dict(sorted(
+        found.items(),
+        key=lambda item: (
+            item[1][0].casefold(),
+            item[0].casefold(),
+        ),
+    ))
+
+
+def launch_registered_desktop(app_id):
+    apps = registered_applications()
+
+    if app_id not in apps:
+        fail("Application is not registered or is hidden.")
+
+    try:
+        success = apps[app_id][1].launch([], None)
+    except Exception as exc:
+        fail(f"Desktop application launch failed: {exc}")
+
+    if not success:
+        fail("Desktop application launch was rejected.")
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Launch applications on a selected GPU."
+    )
+    sub = parser.add_subparsers(dest="action", required=True)
+
+    app_listing = sub.add_parser("apps")
+    app_listing.add_argument("--json", action="store_true")
+
+    desktop_launch = sub.add_parser("launch-desktop")
+    desktop_launch.add_argument("--gpu", type=int, required=True)
+    desktop_launch.add_argument("--id", required=True)
+
+    desktop_exec = sub.add_parser("exec-desktop")
+    desktop_exec.add_argument("--id", required=True)
+
+    listing = sub.add_parser("list")
+    listing.add_argument("--json", action="store_true")
+
+    launching = sub.add_parser("launch")
+    launching.add_argument(
+        "--gpu", type=int, required=True
+    )
+    launching.add_argument(
+        "command", nargs=argparse.REMAINDER
+    )
+
+    args = parser.parse_args()
+
+    if args.action == "apps":
+        apps = [
+            {"id": app_id, "label": label}
+            for app_id, (label, _) in
+            registered_applications().items()
+        ]
+        if args.json:
+            print(json.dumps({
+                "schema_version": 1,
+                "apps": apps,
+                "count": len(apps),
+            }, indent=2))
+        else:
+            for app in apps:
+                print(f'{app["label"]} [{app["id"]}]')
+        return
+
+    if args.action == "exec-desktop":
+        launch_registered_desktop(args.id)
+        return
+
+    devices = detected_gpus()
+
+    if args.action == "list":
+        if args.json:
+            print(json.dumps({
+                "schema_version": 1,
+                "provider": "switcheroo-control",
+                "gpu_count": len(devices),
+                "devices": devices,
+                "graphics_offload_only": True,
+            }, indent=2))
+        else:
+            for gpu in devices:
+                default = (
+                    " [default]"
+                    if gpu["default"] else ""
+                )
+                print(
+                    f'{gpu["index"]}: {gpu["name"]}{default}'
+                )
+        return
+
+    if args.action == "launch-desktop":
+        valid_indices = {gpu["index"] for gpu in devices}
+        if args.gpu not in valid_indices:
+            fail("Selected GPU is unavailable.")
+
+        if args.id not in registered_applications():
+            fail("Selected desktop application is unavailable.")
+
+        executable = shutil.which("switcherooctl")
+        if not executable:
+            fail("switcherooctl is unavailable.")
+
+        os.execv(
+            executable,
+            [
+                executable,
+                "launch",
+                "-g",
+                str(args.gpu),
+                str(Path(__file__).resolve()),
+                "exec-desktop",
+                "--id",
+                args.id,
+            ],
+        )
+
+    command = args.command
+
+    if command and command[0] == "--":
+        command = command[1:]
+
+    if not command:
+        fail("Specify an application to launch.")
+
+    valid_indices = {
+        device["index"] for device in devices
+    }
+
+    if args.gpu not in valid_indices:
+        fail(
+            f"GPU {args.gpu} is unavailable. "
+            "Refresh the GPU list and try again."
+        )
+
+    executable = shutil.which("switcherooctl")
+    if not executable:
+        fail("switcherooctl is unavailable.")
+
+    try:
+        os.execv(
+            executable,
+            [
+                executable,
+                "launch",
+                "-g",
+                str(args.gpu),
+                *command,
+            ],
+        )
+    except OSError as exc:
+        fail(f"Application launch failed: {exc}")
+
+
+if __name__ == "__main__":
+    main()

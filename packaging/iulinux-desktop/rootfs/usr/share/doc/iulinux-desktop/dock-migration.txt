@@ -1,0 +1,49 @@
+IULinux dock migration (version 3)
+===================================
+
+Package upgrades never reset user panels. In Settings -> Apps & Updates ->
+What's New in IULinux or Appearance & Desktop -> IULinux Dock, check the dock,
+review the proposed change, and explicitly approve or cancel it.
+
+The guided repair supports one native bottom application panel on a single
+active display at least 900 logical pixels wide. It can change the length
+mode (fit content), alignment (center), floating setting, launcher icon and
+icons-only task manager pins. Already compact panels can receive branding.
+Explicit pins retain their order and values; missing installed IULinux
+shortcuts are appended. Unset pins receive installed IULinux defaults.
+The original unset state is distinct from an explicit empty list.
+It preserves widgets, visibility, height, opacity and other desktop settings.
+It does not replace a customized panel or merge multiple panels, and excludes
+custom length, nonzero offset, locked panels and flexible panel spacers.
+Unsupported layouts may use Plasma Edit Mode -> Add Panel -> IULinux Dock.
+
+Before applying, a private recovery record is written in the existing local
+appearance backup directory (${XDG_CONFIG_HOME:-$HOME/.config}/
+iulinux-appearance-backups). It includes the live before/target geometry and explicit widget settings and
+checksummed copies of the saved Plasma configuration files (up to 4 MiB each).
+Saved files are not a snapshot of unsaved session state. They are never
+replaced by the guided repair. A fresh readback is required before success.
+
+After applying, choose Keep New Dock or Restore Previous Dock. The restore
+button remains available in Settings as long as the panel, display and
+widget identity match and the current managed settings belong to the recorded
+transition. Later unrelated edits to managed settings block automatic restore.
+Version 1 geometry-only records remain restorable. Extending an active v1
+record preserves its original geometry in the new v2 record; the v1 file
+is retained. The v2 saved-file copies represent the pre-extension session. A failed or interrupted
+change retains its recovery record; use Check Dock before retrying.
+
+Optional manual backup and migration for other layouts:
+1. Log out of Plasma, log into a text console as your usual user and run
+   iulinux-dock-backup (without sudo). The command prints a private backup
+   directory and records SHA-256 hashes of saved files.
+2. Log back into Plasma. Use Edit Mode -> Add Panel -> IULinux Dock. Keep the
+   old panels until you are satisfied with the replacement.
+3. Remove only panels you explicitly choose using Plasma's own panel editor.
+   Do not reset the global theme or wallpaper.
+
+Manual recovery: log out of Plasma first. In a text console as the same user,
+inspect the manual backup manifest and verify its hashes. Preserve a second
+copy of current configuration before copying backed-up files over their
+counterparts in ${XDG_CONFIG_HOME:-$HOME/.config}. Never use sudo or restore
+while plasmashell is running. A backup does not restore retired widget code.

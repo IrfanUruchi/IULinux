@@ -1,0 +1,12 @@
+[Unit]
+Description=IULinux explicitly authorized processor startup restoration
+After=systemd-modules-load.service power-profiles-daemon.service iulinux-power-automation.service
+ConditionPathExists=/var/lib/iulinux-processor-power/startup.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/iulinux/iulinux-processor-power-startup restore
+TimeoutStartSec=30
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,31 @@
+IULinux boot recovery: advisory observation, not automatic repair
+
+On an installed IULinux system, APT pre/post hooks record a pending marker and
+then a boot artifact inspection. The post hook may run after a failed dpkg
+operation. Neither the hook nor its report certifies transaction success.
+The inspection is bounded to 60 seconds; errors do not change APT's outcome.
+Offline construction, chroots, live sessions and containers are excluded on a
+best-effort, conservative basis. The administrator-editable hook is a conffile.
+
+Before rebooting after updates, review:
+  sudo /usr/lib/iulinux/iulinux-boot-recovery status
+  sudo /usr/lib/iulinux/iulinux-boot-recovery check
+  sudo /usr/lib/iulinux/iulinux-boot-integrity --json
+If checks show attention, unknown or an interrupted observation, investigate
+before rebooting. The update result and dpkg status require separate review.
+A pending marker is not proof of failure; a post observation is not proof of
+success. The tool does not change GRUB, EFI variables, kernels or packages.
+
+After booting and manually verifying the desktop and required hardware, record:
+  sudo /usr/lib/iulinux/iulinux-boot-recovery record-boot --confirm
+This stores at most 16 boot IDs, releases and hashes of the current on-disk
+kernel, initramfs and module dependency index. It does not attest that these
+bytes are the ones loaded during boot. One record per boot ID is allowed.
+No record authorizes removal of a kernel. Existing guardian restrictions remain.
+
+If a new kernel fails, try an earlier kernel in GRUB Advanced options when
+available. Do not assume an artifact candidate is a known-good boot. If GRUB
+or shim itself does not start, use trusted recovery media, identify the actual
+root and EFI partitions, and follow an installation-specific recovery procedure.
+Do not blindly reinstall GRUB or modify EFI entries. No automatic rollback,
+filesystem snapshot, boot selection or boot-success service is installed.

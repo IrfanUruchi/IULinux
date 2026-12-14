@@ -1,0 +1,195 @@
+#!/usr/bin/python3 -I
+"""Authorize or revoke future processor limit restoration.
+
+Saving does not apply limits or activate services.
+Revoking does not change current processor limits.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+
+CONTROL = Path(
+    "/usr/lib/iulinux/iulinux-processor-power-control"
+)
+
+
+def parse_command(argv):
+    if argv == ["revoke"]:
+        return "revoke", ()
+
+    if (
+        len(argv) == 3
+        and argv[0] == "save"
+        and all(
+            re.fullmatch(r"[1-9][0-9]{0,3}", value)
+            for value in argv[1:]
+        )
+    ):
+        pl1, pl2 = map(int, argv[1:])
+
+        if pl1 > pl2:
+            raise ValueError("PL1 must not exceed PL2")
+
+        return "save", (pl1, pl2)
+
+    raise ValueError(
+        "Usage: iulinux-processor-power-persistence "
+        "{save PL1_W PL2_W|revoke}"
+    )
+
+
+def load_control():
+    # Only package-owned privileged implementation.
+    for path in (CONTROL, *CONTROL.parents):
+        info = path.lstat()
+
+        if (
+            info.st_uid != 0
+            or info.st_mode & 0o022
+            or stat.S_ISLNK(info.st_mode)
+        ):
+            raise RuntimeError("Untrusted processor helper path")
+
+    if not CONTROL.is_file():
+        raise RuntimeError("Processor control helper missing")
+
+    loader = importlib.machinery.SourceFileLoader(
+        "iulinux_persistent_processor_control",
+        str(CONTROL),
+    )
+
+    spec = importlib.util.spec_from_loader(
+        loader.name, loader
+    )
+
+    module = importlib.util.module_from_spec(spec)
+
+    sys.modules[spec.name] = module
+    loader.exec_module(module)
+
+    if module.TESTING:
+        raise RuntimeError(
+            "Test overrides prohibited in privileged operation"
+        )
+
+    return module
+
+
+def read_machine_id():
+    value = Path("/etc/machine-id").read_text().strip()
+
+    if (
+        not re.fullmatch(r"[0-9a-f]{32}", value)
+        or value == "0" * 32
+    ):
+        raise ValueError("Installation identity unavailable")
+
+    return value
+
+
+def read_reports(power):
+    policy = power.run_json_helper(
+        "/usr/lib/iulinux/iulinux-processor-power-policy",
+        "processor power policy",
+    )
+
+    status = power.run_json_helper(
+        "/usr/lib/iulinux/iulinux-processor-power-status",
+        "processor power status",
+    )
+
+    return policy, status
+
+
+def execute(
+    argv, *,
+    power,
+    owner,
+    open_directory,
+    reports,
+    machine_identity,
+):
+    # Dependency injection is internal to this module.
+    # No CLI argument can select a path, owner or backend.
+
+    operation, pair = parse_command(argv)
+
+    directory_fd = open_directory()
+
+    try:
+        if operation == "revoke":
+            removed = power.revoke_persistent_policy(
+                directory_fd, owner
+            )
+
+            return {
+                "status": "revoked" if removed else "absent",
+                "hardware_applied": False,
+            }
+
+        policy, status = reports()
+
+        saved = power.store_persistent_policy(
+            directory_fd,
+            owner,
+            policy,
+            status,
+            machine_identity(),
+            *pair,
+        )
+
+        return {
+            "status": "saved",
+            "pl1_w": saved["pl1_w"],
+            "pl2_w": saved["pl2_w"],
+            "hardware_applied": False,
+        }
+
+    finally:
+        os.close(directory_fd)
+
+
+def main(argv=None):
+    if os.geteuid() != 0:
+        print(
+            "Administrator authorization required",
+            file=sys.stderr,
+        )
+        return 77
+
+    argv = sys.argv[1:] if argv is None else argv
+
+    try:
+        parse_command(argv)
+
+        power = load_control()
+
+        result = execute(
+            argv,
+            power=power,
+            owner=0,
+            open_directory=power.open_root_policy_directory,
+            reports=lambda: read_reports(power),
+            machine_identity=read_machine_id,
+        )
+
+    except (OSError, ValueError, RuntimeError) as exc:
+        print(
+            "Persistent policy operation failed: " + str(exc),
+            file=sys.stderr,
+        )
+        return 1
+
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,32 @@
+IULinux Update Guardian: conservative APT pre-transaction gate
+
+The package-owned /usr/lib/iulinux/iulinux-update-guardian consumes APT's
+DPkg::Pre-Install-Pkgs protocol version 3 through stdin. The administrator
+configuration /etc/apt/apt.conf.d/98iulinux-update-guardian is a conffile.
+
+Protected package families cannot be removed or downgraded through the hook.
+Normal upgrades and installation of new versions are allowed. Kernel image,
+module and selected metapackage removal is blocked in this first implementation,
+including intentional old-kernel cleanup. A verified running/fallback inventory
+and boot-artifact post-check must precede selective cleanup support.
+
+This does not protect the transaction that first installs the guardian, direct
+dpkg operations, APT configurations that bypass hooks, firmware flashes, package
+maintainer scripts, storage corruption, power loss or upstream boot defects.
+It does not repair a missing bootloader or certify post-update bootability.
+It does not attempt an automatic rollback. Administrators undertaking a planned
+boot-stack migration must use a separately qualified recovery procedure.
+
+Experimental same-branch prebuilt open NVIDIA replacement (amd64):
+Normal protection is unchanged. Explicit per-invocation review is required.
+IULinux::Guardian::NvidiaRepairTarget identifies a distinct target kernel.
+IULinux::Guardian::NvidiaRepairApproval=review rejects the actual APT hook
+plan and prints a digest only if structural and archive checks pass. A later
+explicit digest approval is bound to that boot ID, target, ordered transaction
+and archive contents. Never persist these options in apt.conf. The review
+operation is not an APT simulation; the guard deliberately rejects before dpkg.
+Running, target and recorded kernel modules cannot be removed. No general
+kernel cleanup, other removals or unrelated changes are authorized. Review
+backup and independent recovery readiness before any approval. APT archive
+trust remains required. This does not prove bootability or offer rollback.
+Do not use this experimental path until the real hook and upgrade are qualified.

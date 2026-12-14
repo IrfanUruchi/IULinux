@@ -18,6 +18,19 @@ Components.SettingsPage {
     property var firmware:
         ({})
 
+    property var updatePolicy: ({})
+
+    readonly property var kernelReport: {
+        try { return JSON.parse(page.backend.kernelStatusJson) }
+        catch (error) { return ({}) }
+    }
+
+
+    function reloadUpdatePolicy() {
+        try { page.updatePolicy = JSON.parse(page.backend.updatePolicyJson) }
+        catch (error) { page.updatePolicy = ({}) }
+    }
+
     titleText:
         "Apps & Updates"
 
@@ -148,14 +161,18 @@ Components.SettingsPage {
     Component.onCompleted: {
         page.backend.refreshApps()
         page.backend.refreshFirmware()
+        page.backend.refreshKernelStatus()
 
         page.reloadApps()
         page.reloadFirmware()
+        page.reloadUpdatePolicy()
     }
 
     Connections {
         target:
             page.backend
+
+        function onUpdatePolicyChanged() { page.reloadUpdatePolicy() }
 
         function onAppsChanged() {
             page.reloadApps()
@@ -181,6 +198,39 @@ Components.SettingsPage {
 
         color:
             Kirigami.Theme.negativeTextColor
+    }
+
+    Components.SettingsSection {
+        titleText: "What's New in IULinux"
+        subtitleText: "Feature announcements are separate from security and package updates."
+
+        Controls.Label {
+            Layout.fillWidth: true
+            text: page.backend.featureAnnouncement
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+        }
+
+        Components.DockMigrationControls { backend: page.backend }
+
+        Controls.CheckBox {
+            Layout.fillWidth: true
+            text: "Notify me about new IULinux features"
+            checked: page.backend.featureNotificationsEnabled
+            onClicked: {
+                page.backend.setFeatureNotificationsEnabled(checked)
+                checked = Qt.binding(function() {
+                    return page.backend.featureNotificationsEnabled
+                })
+            }
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
+            text: "Optional desktop announcements when you open Settings, if notifications are available. No additional background checks."
+            wrapMode: Text.WordWrap
+            opacity: 0.72
+        }
     }
 
     Components.SettingsSection {
@@ -589,11 +639,82 @@ Components.SettingsPage {
     }
 
     Components.SettingsSection {
+        titleText: "System & Kernel"
+        subtitleText: "Read-only status. Boot observations do not establish bootability."
+        Components.SettingsRow {
+            labelText: "Running kernel"
+            valueText: page.kernelReport.running_kernel || "Unknown"
+        }
+        Components.SettingsRow {
+            labelText: "Installed kernel images"
+            valueText: Array.isArray(page.kernelReport.installed_kernels)
+                ? (page.kernelReport.installed_kernels.length ? page.kernelReport.installed_kernels.join(", ") : "None identified") : "Unknown"
+        }
+        Components.SettingsRow {
+            labelText: "Restart marker"
+            valueText: page.kernelReport.reboot_required === true ? "Present"
+                : page.kernelReport.reboot_required === false ? "Not present" : "Unknown"
+        }
+        Components.SettingsRow {
+            labelText: "Update Guardian"
+            valueText: page.kernelReport.guardian || "Unknown"
+        }
+        Components.DisclosureSection {
+            titleText: "Driver and boot details"
+            Components.SettingsRow {
+                labelText: "Loaded NVIDIA module"
+                valueText: page.kernelReport.nvidia_loaded || "Not loaded or unknown"
+            }
+            Components.SettingsRow {
+                labelText: "On-disk NVIDIA module"
+                valueText: page.kernelReport.nvidia_disk || "Not established"
+            }
+            Controls.Label {
+                Layout.fillWidth: true
+                text: page.kernelReport.nvidia_status || "Driver status unknown"
+                textFormat: Text.PlainText
+                wrapMode: Text.WordWrap
+            }
+            Controls.Button {
+                text: "Check Boot Integrity"
+                onClicked: page.backend.openBootInspection("integrity")
+            }
+            Controls.Button {
+                text: "View Boot Recovery Status"
+                onClicked: page.backend.openBootInspection("recovery")
+            }
+            Controls.Label {
+                Layout.fillWidth: true
+                text: "Administrator-authorized terminal inspection only. No repair, removal, or reboot."
+                wrapMode: Text.WordWrap
+            }
+        }
+        Controls.Button {
+            text: "Refresh Kernel Status"
+            enabled: !page.backend.kernelStatusBusy
+            onClicked: page.backend.refreshKernelStatus()
+        }
+        Controls.BusyIndicator {
+            running: page.backend.kernelStatusBusy
+            visible: running
+        }
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: !!page.kernelReport.error
+            text: page.kernelReport.error || ""
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+        }
+    }
+
+    Components.SettingsSection {
         titleText:
             "System Updates"
 
         trailingText:
-            page.updateCount() === 0
+            !page.apps.updates || page.apps.updates.available !== true
+            ? "Update status unavailable"
+            : page.updateCount() === 0
             ? "No updates listed"
             : (
                 page.updateCount()
@@ -627,7 +748,8 @@ Components.SettingsPage {
                     "Available"
 
                 valueText:
-                    page.updateCount() + ""
+                    page.apps.updates && page.apps.updates.available === true
+                    ? String(page.updateCount()) : "Unknown"
 
                 detailText:
                     "Package updates"
@@ -638,7 +760,8 @@ Components.SettingsPage {
                     "IULinux"
 
                 valueText:
-                    page.iulinuxUpdateCount() + ""
+                    page.apps.updates && page.apps.updates.available === true
+                    ? String(page.iulinuxUpdateCount()) : "Unknown"
 
                 detailText:
                     "IULinux package updates"
@@ -649,9 +772,8 @@ Components.SettingsPage {
                     "Restart"
 
                 valueText:
-                    page.apps.reboot_required
-                    ? "Required"
-                    : "Not required"
+                    page.apps.reboot_required === true ? "Required"
+                    : page.apps.reboot_required === false ? "Not required" : "Unknown"
 
                 detailText:
                     "Current system state"
@@ -662,15 +784,16 @@ Components.SettingsPage {
             Layout.fillWidth: true
 
             Controls.Button {
-                text:
-                    "Open Software Center"
-
-                enabled:
-                    page.apps.discover_available
-                    === true
-
-                onClicked:
-                    page.backend.openSoftwareCenter()
+                text: "Check for Updates"
+                onClicked: page.backend.openGuardedSystemUpdate("check")
+            }
+            Controls.Button {
+                text: "Install System Updates"
+                onClicked: page.backend.openGuardedSystemUpdate("upgrade")
+            }
+            Controls.Button {
+                text: "Refresh Status"
+                onClicked: page.backend.refreshApps()
             }
 
             Item {
@@ -680,9 +803,70 @@ Components.SettingsPage {
 
         Controls.Label {
             Layout.fillWidth: true
+            visible: !!page.apps.updates && page.apps.updates.available === false
+            text: page.apps.updates ? (page.apps.updates.error || "Update status unavailable") : ""
+            textFormat: Text.PlainText
+            wrapMode: Text.WordWrap
+            color: Kirigami.Theme.negativeTextColor
+        }
+
+        Components.SettingsRow {
+            labelText: "Automatic security updates"
+            valueText: page.updatePolicy.mode === "security"
+                ? (page.updatePolicy.effective_matches && page.updatePolicy.scheduler_ready
+                   ? "Scheduled" : "Configured, not verified")
+                : page.updatePolicy.mode === "manual" && page.updatePolicy.effective_matches
+                  ? "Manual installation" : page.updatePolicy.mode === "unmanaged"
+                    ? "Native / unmanaged policy" : "Unavailable or externally changed"
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
+            text: "Native APT interval: " + (page.updatePolicy.native_periodic_install ?? "Unknown")
+                + " · Scheduled APT job: " + (page.updatePolicy.transaction_active === true ? "Running"
+                  : page.updatePolicy.transaction_active === false ? "Idle" : "Unknown")
+            wrapMode: Text.WordWrap
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
+            text: "Security mode allows Ubuntu security and ESM security origins only. Installation uses native APT scheduling, AC-power and metered-connection safeguards, with no automatic reboot or package cleanup. Manual mode retains daily metadata checks. Existing administrator policies are not changed until you explicitly approve a mode."
+            wrapMode: Text.WordWrap
+        }
+
+        Flow {
+            Layout.fillWidth: true
+            spacing: Kirigami.Units.smallSpacing
+            Controls.Button {
+                text: "Enable security updates"
+                enabled: page.updatePolicy.available === true && !page.backend.updatePolicyBusy
+                onClicked: page.backend.saveUpdatePolicy("security")
+            }
+            Controls.Button {
+                text: "Manual installation"
+                enabled: page.updatePolicy.available === true && !page.backend.updatePolicyBusy
+                onClicked: page.backend.saveUpdatePolicy("manual")
+            }
+            Controls.Button {
+                text: "Refresh"
+                enabled: !page.backend.updatePolicyBusy
+                onClicked: page.backend.refreshUpdatePolicy()
+            }
+            Controls.BusyIndicator { running: page.backend.updatePolicyBusy; visible: running }
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: page.backend.updatePolicyMessage + (page.updatePolicy.error ? "\n" + page.updatePolicy.error : "")
+            wrapMode: Text.WordWrap
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
 
             text:
-                "IULinux does not silently install system updates from this page."
+                "System updates open the guarded IULinux updater for review and confirmation. Refresh status after closing it. Firmware is managed separately."
 
             wrapMode:
                 Text.WordWrap
@@ -820,7 +1004,7 @@ Components.SettingsPage {
                             : (
                                 page.firmware.metadata_fresh
                                 === true
-                                ? "No firmware updates available"
+                                ? (page.firmware.supported_device_count === 0 ? "No supported firmware update targets" : "No firmware updates available")
                                 : "No updates in current metadata"
                               )
                           )
@@ -854,6 +1038,38 @@ Components.SettingsPage {
                         0.68
                 }
             }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            Controls.Button {
+                text: "Check Status"
+                enabled: !page.backend.firmwareBusy
+                onClicked: page.backend.refreshFirmware()
+            }
+            Controls.Button {
+                text: "Refresh Firmware Metadata"
+                enabled: !page.backend.firmwareBusy
+                onClicked: page.backend.refreshFirmwareMetadata()
+            }
+            Controls.BusyIndicator {
+                running: page.backend.firmwareBusy
+                visible: running
+            }
+        }
+
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: page.firmware.refresh_result || ""
+            wrapMode: Text.WordWrap
+        }
+        Controls.Label {
+            Layout.fillWidth: true
+            visible: text.length > 0
+            text: page.firmware.query_error || ""
+            wrapMode: Text.WordWrap
+            color: Kirigami.Theme.negativeTextColor
         }
 
         Repeater {
@@ -929,8 +1145,8 @@ Components.SettingsPage {
                                         "Review Update"
 
                                     enabled:
-                                        firmwareCard.modelData.reviewable
-                                        === true
+                                        !page.backend.firmwareBusy
+                                        && firmwareCard.modelData.reviewable === true
 
                                     onClicked:
                                         page.backend.reviewFirmwareUpdate(
@@ -990,7 +1206,8 @@ Components.SettingsPage {
                                     !== true
 
                                 text:
-                                    "This update is shown for transparency, but IULinux will not offer a review action unless fwupd marks it supported, trusted and as an upgrade."
+                                    (firmwareCard.modelData.review_blockers || []).join(" · ")
+                                    || "This update is not eligible for review."
 
                                 wrapMode:
                                     Text.WordWrap
@@ -1106,7 +1323,7 @@ Components.SettingsPage {
             text:
                 page.firmware.metadata_fresh
                 === true
-                ? "No firmware updates are available in the current trusted metadata."
+                ? (page.firmware.supported_device_count === 0 ? "No detected devices are currently supported by LVFS." : "No firmware updates are available in the current trusted metadata.")
                 : "No firmware updates are listed, but metadata freshness could not be confirmed."
 
             wrapMode:
@@ -1120,7 +1337,7 @@ Components.SettingsPage {
             Layout.fillWidth: true
 
             text:
-                "Firmware installation is handled by Discover and fwupd. Safety checks, authorization, firmware verification and reboot handling remain upstream-owned."
+                "Firmware installation is handled by Discover and fwupd. Safety checks, authorization, firmware verification and reboot handling remain upstream-owned. Secure Boot database changes require separate native compatibility review; a listed signature does not prove bootability."
 
             wrapMode:
                 Text.WordWrap
@@ -1197,6 +1414,17 @@ Components.SettingsPage {
 
                 valueText:
                     page.firmwareMetadataText()
+            }
+
+            Components.SettingsRow {
+                labelText: "Secure Boot (EFI variable)"
+                valueText: page.firmware.secure_boot_state || "unknown"
+            }
+
+            Components.SettingsRow {
+                labelText: "Pending firmware activations"
+                valueText: typeof page.firmware.pending_activation_count === "number"
+                    ? String(page.firmware.pending_activation_count) : "Unknown"
             }
 
             Components.SettingsRow {

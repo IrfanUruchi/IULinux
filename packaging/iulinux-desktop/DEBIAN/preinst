@@ -1,0 +1,164 @@
+#!/usr/bin/python3 -I
+"""Conservative first-policy initialization before dependency configuration.
+Never replace an existing policy. Ambiguous prior state is preserved and reported.
+"""
+import fcntl
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+
+CONFIG = Path('/etc/apt/apt.conf.d/99-iulinux-update-policy')
+HEADER = '// IULinux managed update policy v1\n'
+PREFIX = 'Unattended-Upgrade::'
+GUARDS = {PREFIX + k: v for k, v in {
+    'Automatic-Reboot': 'false', 'Remove-Unused-Dependencies': 'false',
+    'Remove-New-Unused-Dependencies': 'false', 'Remove-Unused-Kernel-Packages': 'false',
+    'OnlyOnACPower': 'true', 'MinBatteryLevel': 'ac-only',
+    'Skip-Updates-On-Metered-Connections': 'true', 'MinimalSteps': 'true',
+    'InstallOnShutdown': 'false', 'AutoFixInterruptedDpkg': 'false',
+}.items()}
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C', 'LANG': 'C'}
+
+
+def origins(codename):
+    return [f'Ubuntu:{codename}-security', f'UbuntuESMApps:{codename}-apps-security',
+            f'UbuntuESM:{codename}-infra-security']
+
+
+def settings(mode):
+    if mode not in ('manual', 'security'):
+        raise ValueError('Invalid update mode')
+    return {'APT::Periodic::Enable': '1', 'APT::Periodic::Update-Package-Lists': '1',
+            'APT::Periodic::Unattended-Upgrade': '1' if mode == 'security' else '0', **GUARDS}
+
+
+def render(mode, codename):
+    if not re.fullmatch('[a-z][a-z0-9-]{0,39}', codename):
+        raise ValueError('Invalid Ubuntu codename')
+    lines = [HEADER.rstrip(), '// mode: ' + mode]
+    lines += [f'{k} "{v}";' for k, v in settings(mode).items()]
+    for key in ('Allowed-Origins', 'Origins-Pattern'):
+        lines.append(f'#clear {PREFIX}{key};')
+    lines.append(PREFIX + 'Allowed-Origins {')
+    lines += [f'  "{origin}";' for origin in origins(codename)]
+    lines.append('};')
+    return ('\n'.join(lines) + '\n').encode()
+
+
+def parse_dump(output):
+    values = {}
+    for line in output.splitlines():
+        match = re.fullmatch(r'([^\s]+) "(.*)";', line.strip())
+        if match:
+            values.setdefault(match[1].lower(), []).append(match[2])
+    return values
+
+
+def scalar(values, key):
+    found = values.get(key.lower(), [])
+    return found[0] if len(found) == 1 else None
+
+
+def effective_matches(values, mode, codename):
+    if any(scalar(values, key) != value for key, value in settings(mode).items()):
+        return False
+    for key in ('APT::Get::AllowUnauthenticated', 'Acquire::AllowInsecureRepositories',
+                'Acquire::AllowDowngradeToInsecureRepositories'):
+        if values.get(key.lower(), []) not in ([], ['0'], ['false'], ['no'], ['off']):
+            return False
+    for name in ('Allowed-Origins', 'Origins-Pattern'):
+        key = (PREFIX + name).lower()
+        # Reject nonempty scalar and any named/nested entries, not just extra list items.
+        if values.get(key, []) not in ([], ['']):
+            return False
+        if any(k.startswith(key + '::') and k != key + '::' for k in values):
+            return False
+        expected = sorted(origins(codename)) if name == 'Allowed-Origins' else []
+        if sorted(values.get(key + '::', [])) != expected:
+            return False
+    return True
+
+
+
+def eligible(values):
+    # An existing unattended-install setting (including explicit zero) is
+    # administrator territory. Also preserve other non-default policy values.
+    desired = {k.lower(): v for k, v in settings('manual').items()}
+    for key, value in values.items():
+        if key == 'apt::periodic::unattended-upgrade' or key.startswith('apt::periodic::unattended-upgrade::'):
+            return False
+        if key in ('apt::get::allowunauthenticated', 'acquire::allowinsecurerepositories',
+                   'acquire::allowdowngradetoinsecurerepositories') and value not in (['0'], ['false'], ['no'], ['off']):
+            return False
+        if key == 'apt::periodic' and value != ['']:
+            return False
+        if key.startswith('unattended-upgrade') and value != ['']:
+            return False
+        if key.startswith('apt::periodic::') and (key not in desired or value != [desired[key]]):
+            return False
+    return True
+
+
+def dependency_state():
+    result = subprocess.run(['/usr/bin/dpkg-query', '-W', '-f=${Status}\t${Config-Version}', 'unattended-upgrades'],
+                            env=ENV, capture_output=True, text=True, timeout=5)
+    if result.returncode == 1 and not result.stdout.strip():
+        return True  # no matching package (including a clean base)
+    return result.returncode == 0 and result.stdout in ('install ok unpacked\t', 'unknown ok not-installed\t')
+
+
+def apt_values():
+    return parse_dump(subprocess.check_output(['/usr/bin/apt-config', 'dump'], env=ENV, text=True, timeout=5))
+
+
+def initialize(os_release=Path('/etc/os-release')):
+    data = dict(line.split('=', 1) for line in os_release.read_text().splitlines() if '=' in line)
+    codename = data.get('UBUNTU_CODENAME', '').strip('"\'')
+    if data.get('ID', '').strip('"\'') != 'iulinux':
+        return 'unsupported base or release not configured; policy preserved'
+    payload = render('manual', codename)
+    dirfd = os.open(CONFIG.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        st = os.fstat(dirfd)
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise ValueError('unsafe APT configuration directory')
+        fcntl.flock(dirfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Include dangling symlinks, removed-package configuration and custom policy.
+        if any(os.path.lexists(CONFIG.parent/name) for name in (CONFIG.name, '20auto-upgrades', '50unattended-upgrades')):
+            return 'existing APT policy files preserved'
+        if not dependency_state() or not eligible(apt_values()):
+            return 'prior unattended-upgrades state or policy not safely distinguishable; preserved'
+        fd, name = tempfile.mkstemp(prefix='.iulinux-policy-init-', dir=CONFIG.parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                os.fchmod(stream.fileno(), 0o644)
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            # Publish atomically, without ever replacing an administrator's file.
+            os.link(name, CONFIG)
+            try:
+                if not effective_matches(apt_values(), 'manual', codename):
+                    raise ValueError('manual initialization not effective')
+                os.fsync(dirfd)
+            except Exception:
+                CONFIG.unlink()
+                os.fsync(dirfd)
+                raise
+        finally:
+            os.unlink(name)
+        return 'initialized manual update policy; explicit security opt-in remains available'
+    finally:
+        os.close(dirfd)
+
+
+if __name__ == '__main__':
+    if len(sys.argv) > 1 and sys.argv[1] in ('install', 'upgrade'):
+        try:
+            print('[IULinux] ' + initialize(), file=sys.stderr)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print('[IULinux] Update policy initialization not established; administrator review: ' + str(exc), file=sys.stderr)

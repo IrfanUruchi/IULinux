@@ -1,0 +1,10 @@
+#!/usr/bin/python3 -I
+"""Polkit entry point: only a single generation-aware profile request."""
+import os
+import sys
+sys.path.insert(0, '/usr/lib/iulinux/power_coordinator')
+from client import main
+if __name__ == '__main__':
+    if os.geteuid() != 0:
+        raise SystemExit('Administrator authorization required')
+    raise SystemExit(main())

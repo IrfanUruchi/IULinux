@@ -21,8 +21,8 @@ load_profile()
 {
     local id="${1:-}"
 
-    [[ -n "${id}" ]] || {
-        echo "[FAIL] Profile name required." >&2
+    [[ "${id}" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || {
+        echo "[FAIL] Invalid profile ID." >&2
         exit 2
     }
 
@@ -43,6 +43,10 @@ load_profile()
 
     # shellcheck disable=SC1090
     source "${PROFILE_MANIFEST}"
+    [[ "${PROFILE_ID:-}" == "${id}" ]] || {
+        echo "[FAIL] Profile manifest ID mismatch." >&2
+        exit 3
+    }
 }
 
 read_packages()
@@ -288,8 +292,23 @@ install_profile()
         exit 0
     fi
 
-    mapfile -t packages < <(read_packages)
-    mapfile -t architectures < <(read_architectures)
+    local package_text architecture_text dynamic_text simulation pkg arch
+    package_text="$(read_packages)"
+    architecture_text="$(read_architectures)"
+    packages=()
+    architectures=()
+    if [[ -n "${package_text}" ]]; then
+        mapfile -t packages <<< "${package_text}"
+    fi
+    if [[ -n "${architecture_text}" ]]; then
+        mapfile -t architectures <<< "${architecture_text}"
+    fi
+    for pkg in "${packages[@]}"; do
+        [[ "${pkg}" =~ ^[a-z0-9][a-z0-9+.-]*(:[a-z0-9][a-z0-9._-]*)?$ ]] || {
+            echo "[FAIL] Invalid static package specification: ${pkg}" >&2
+            exit 9
+        }
+    done
 
     for arch in "${architectures[@]}"; do
         [[ "${arch}" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || {
@@ -363,7 +382,14 @@ install_profile()
     dynamic_packages=()
 
     if [[ -x "${PROFILE_PATH}/resolve-packages" ]]; then
-        mapfile -t dynamic_packages < <(read_dynamic_packages)
+        # Process substitution would hide the resolver's exit status.
+        dynamic_text="$(read_dynamic_packages)" || {
+            echo "[FAIL] Dynamic package resolution failed." >&2
+            exit 9
+        }
+        if [[ -n "${dynamic_text}" ]]; then
+            mapfile -t dynamic_packages <<< "${dynamic_text}"
+        fi
 
         for pkg in "${dynamic_packages[@]}"; do
             [[ -n "${pkg}" ]] || continue
@@ -409,7 +435,18 @@ install_profile()
     LC_ALL=C comm -23         "${tmp_state}/packages-requested"         "${tmp_state}/packages-preexisting"         > "${tmp_state}/packages-owned-explicit"
 
     if (( ${#packages[@]} )); then
-        apt-get install -y --no-install-recommends \
+        simulation="$(LC_ALL=C apt-get -s --no-remove install --no-install-recommends "${packages[@]}")" || {
+            printf '%s\n' "${simulation}" >&2
+            echo "[FAIL] Profile package resolution failed." >&2
+            exit 10
+        }
+        printf '%s\n' "${simulation}"
+        if grep -Eq '^(Remv|Purg) ' <<< "${simulation}"; then
+            echo "[FAIL] Profile installation would remove installed packages." >&2
+            exit 10
+        fi
+        # Retain the execution-time guard even if the resolver plan changes.
+        apt-get install -y --no-install-recommends --no-remove \
             "${packages[@]}"
     fi
 

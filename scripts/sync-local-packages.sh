@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOTFS_DIR="${PROJECT_ROOT}/build/rootfs"
-CHROOT_RUN="${PROJECT_ROOT}/scripts/chroot-run.sh"
+CHROOT_RUN="${PROJECT_ROOT}/scripts/chroot-run-efi-isolated.sh"
 
 REPOSITORY_URI="${IULINUX_REPOSITORY_URI:-https://irfanuruchi.github.io/iulinux-archive/}"
 
@@ -24,6 +24,8 @@ fail()
 
 [[ "${REPOSITORY_URI}" == https://* ]] ||
     fail "Repository URI must use HTTPS"
+
+python3 -B "${PROJECT_ROOT}/scripts/check-package-ownership.py"
 
 sudo -v
 
@@ -105,6 +107,23 @@ guest_debs=()
 for deb in "${debs[@]}"; do
     name="$(basename "${deb}")"
 
+    if [[ "$name" == iulinux-repository_*.deb ]]; then
+        repo_version=$(dpkg-deb -f "$deb" Version)
+        installed=$(sudo chroot "$ROOTFS_DIR" dpkg-query -W             -f='${Status} ${Version}' iulinux-repository 2>/dev/null || true)
+
+        if [[ "$installed" == "install ok installed $repo_version" ]]; then
+            sudo dpkg-deb -x "$deb" "$STAGE_HOST/repository-check"
+            rel=etc/apt/sources.list.d/iulinux.sources
+
+            sudo cmp -s "$STAGE_HOST/repository-check/$rel"                 "$ROOTFS_DIR/$rel" ||
+                fail "Repository configuration differs; review before synchronization"
+
+            guest_debs+=("iulinux-repository=$repo_version")
+            echo "[PASS] Unchanged repository package preserved"
+            continue
+        fi
+    fi
+
     sudo install \
         -m0644 \
         "${deb}" \
@@ -114,31 +133,20 @@ for deb in "${debs[@]}"; do
 done
 
 echo
-echo "[IULinux] Unpacking local package set..."
-
-"${CHROOT_RUN}" \
-    dpkg --unpack \
-    "${guest_debs[@]}"
-
-echo
 echo "[IULinux] Refreshing package indexes..."
 
 "${CHROOT_RUN}" \
-    /usr/bin/env \
-    DEBIAN_FRONTEND=noninteractive \
+    /usr/bin/env IULINUX_OFFLINE_BUILD=1 DEBIAN_FRONTEND=noninteractive \
     apt-get update
 
 echo
-echo "[IULinux] Resolving and configuring dependencies..."
+echo "[IULinux] Resolving and installing the complete local package set..."
 
+# APT resolves the entire set before unpacking. Do not bypass the solver or
+# existing transaction hooks via a direct dpkg --unpack.
 "${CHROOT_RUN}" \
-    /usr/bin/env \
-    DEBIAN_FRONTEND=noninteractive \
-    apt-get \
-        -y \
-        --no-install-recommends \
-        --no-remove \
-        --fix-broken install
+    /usr/bin/env IULINUX_OFFLINE_BUILD=1 DEBIAN_FRONTEND=noninteractive \
+    apt-get -y --no-install-recommends --no-remove install "${guest_debs[@]}"
 
 echo
 echo "[IULinux] Verifying package consistency..."

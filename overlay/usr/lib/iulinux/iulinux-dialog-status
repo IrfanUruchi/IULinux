@@ -1,0 +1,94 @@
+#!/usr/bin/python3
+"""Read-only desktop-session evidence for KDE/GTK/portal dialog diagnosis.
+
+The configured portal preference is not proof that an individual application
+uses a portal. No services are activated, no config is written, no theme is
+forced, and no application is launched.
+"""
+import configparser
+import json
+import os
+from pathlib import Path
+import subprocess
+
+PACKAGES = ('plasma-integration', 'kde-style-breeze', 'xdg-desktop-portal',
+            'xdg-desktop-portal-kde', 'kde-config-gtk-style', 'breeze-gtk-theme')
+ENV_KEYS = ('XDG_CURRENT_DESKTOP', 'XDG_SESSION_TYPE', 'QT_QPA_PLATFORMTHEME',
+            'QT_STYLE_OVERRIDE', 'GTK_THEME', 'GTK_USE_PORTAL')
+
+
+def query(args):
+    try:
+        result = subprocess.run(args, capture_output=True, text=True,
+                                timeout=2, check=False)
+        return {'exit_code': result.returncode, 'value': result.stdout.strip(),
+                'error': result.stderr.strip()}
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {'exit_code': None, 'value': '', 'error': str(exc)}
+
+
+def absolute_dirs(raw):
+    return [Path(p) for p in raw.split(':') if p and Path(p).is_absolute()]
+
+
+def portal_candidates(env, home):
+    """XDG portal config search order: first existing file wins, no merging."""
+    config = absolute_dirs(env.get('XDG_CONFIG_HOME', '')) or [home / '.config']
+    config += absolute_dirs(env.get('XDG_CONFIG_DIRS') or '/etc/xdg')
+    config += [Path('/etc')]
+    data = absolute_dirs(env.get('XDG_DATA_HOME', '')) or [home / '.local/share']
+    data += absolute_dirs(env.get('XDG_DATA_DIRS') or '/usr/local/share:/usr/share')
+    data += [Path("/usr/share")]
+    desktops = [s.lower() for s in env.get('XDG_CURRENT_DESKTOP', '').split(':')
+                if s and all(c.isascii() and (c.isalnum() or c in '_-') for c in s)]
+    names = [f'{d}-portals.conf' for d in desktops] + ['portals.conf']
+    for directory in config + data:
+        for name in names:
+            yield directory / 'xdg-desktop-portal' / name
+
+
+def portal_preference(paths):
+    for path in paths:
+        if not path.is_file():
+            continue
+        parser = configparser.ConfigParser(interpolation=None, strict=False)
+        parser.optionxform = str
+        result = {'path': str(path), 'preferences': {}, 'error': ''}
+        try:
+            with path.open(encoding='utf-8') as stream:
+                parser.read_file(stream)
+            for key in ('default', 'org.freedesktop.impl.portal.FileChooser',
+                        'org.freedesktop.impl.portal.AppChooser',
+                        'org.freedesktop.impl.portal.Settings'):
+                result['preferences'][key] = parser.get('preferred', key, fallback=None)
+        except (OSError, UnicodeError, configparser.Error) as exc:
+            result['error'] = str(exc)
+        return result
+    return {'path': None, 'preferences': {}, 'error': 'No portal preference file found'}
+
+
+def kde_value(group, key):
+    return query(['/usr/bin/kreadconfig6', '--file', 'kdeglobals', '--group', group,
+                  '--key', key])
+
+
+def build_report():
+    return {
+        'schema_version': 1,
+        'session_environment': {key: os.environ.get(key) for key in ENV_KEYS},
+        'packages': {package: query(['/usr/bin/dpkg-query', '-W',
+                     '-f=${db:Status-Abbrev} ${Version}', package]) for package in PACKAGES},
+        'configured_portal': portal_preference(portal_candidates(os.environ, Path.home())),
+        'portal_services': query(['/usr/bin/systemctl', '--user', 'list-units', '--all',
+                                  '--no-pager', '--plain', '*portal*']),
+        'kde': {'scheme': kde_value('General', 'ColorScheme'),
+                'style': kde_value('KDE', 'widgetStyle'),
+                'window_background': kde_value('Colors:Window', 'BackgroundNormal'),
+                'view_background': kde_value('Colors:View', 'BackgroundNormal'),
+                'window_foreground': kde_value('Colors:Window', 'ForegroundNormal')},
+        'note': 'Configured preferences and service state do not prove which backend a specific application used.',
+    }
+
+
+if __name__ == '__main__':
+    print(json.dumps(build_report(), indent=2, sort_keys=True))

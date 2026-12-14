@@ -1,0 +1,11 @@
+IULinux firmware review
+
+The firmware status helper is system-owned; its installed path remains unchanged.
+Only fwupd metadata refresh and read-only queries are issued. Discover owns
+installation and authorization. IULinux blocks its own review handoff on
+ambiguous inventory, pending activation, stale metadata or recognized Secure
+Boot database updates. The native Discover/fwupd path is not blocked globally.
+The SecureBoot EFI variable is observational and does not establish trust or
+compatibility with a future revocation database. Inspect native fwupd errors
+and verify bootloader and EFI compatibility before applying such updates.
+No automatic firmware installation, reboot, or forced override is provided.

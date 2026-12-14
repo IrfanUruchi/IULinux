@@ -3,7 +3,7 @@ set -Eeuo pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ROOTFS="${PROJECT_ROOT}/build/rootfs"
-ISO="${PROJECT_ROOT}/build/IULinux-0.1-dev-amd64.iso"
+ISO="${PROJECT_ROOT}/build/IULinux-0.2-beta1-amd64.iso"
 SHA="${ISO}.sha256"
 
 PASS=0
@@ -66,6 +66,21 @@ for m in dev proc sys run; do
 done
 
 
+section "DIRECTORY PERMISSIONS"
+
+for dir in usr/local usr/local/share; do
+    for base in "${PROJECT_ROOT}/overlay" "${ROOTFS}"; do
+        path="${base}/${dir}"
+
+        if [[ -d "${path}" && ! -L "${path}" ]] &&
+           [[ "$(stat -c %a "${path}")" == 755 ]]; then
+            pass "${path} permissions 755"
+        else
+            fail "${path} must be a directory with permissions 755"
+        fi
+    done
+done
+
 section "IDENTITY"
 
 if grep -qx 'ID=iulinux' "${ROOTFS}/usr/lib/os-release"; then
@@ -74,7 +89,7 @@ else
     fail "IULinux identity missing"
 fi
 
-if grep -qx 'VERSION_ID="0.1-dev"' "${ROOTFS}/usr/lib/os-release"; then
+if grep -qx 'VERSION_ID="0.2"' "${ROOTFS}/usr/lib/os-release"; then
     pass "IULinux version identity"
 else
     fail "Unexpected IULinux version"
@@ -82,6 +97,12 @@ fi
 
 
 section "LEAN DEFAULT POLICY"
+
+if sudo python3 -B "${PROJECT_ROOT}/scripts/check-default-image.py"; then
+    pass "Default-image exclusion policy"
+else
+    fail "Default-image exclusion policy"
+fi
 
 OPTIONAL_PACKAGES=(
     llama.cpp
@@ -142,8 +163,8 @@ do
 done
 
 for f in \
-    "${PROJECT_ROOT}/profiles/ai/overlay/usr/bin/iulinux-ai-init" \
-    "${PROJECT_ROOT}/profiles/ai/overlay/usr/bin/iulinux-ai-info"
+    "${PROJECT_ROOT}/packaging/iulinux-desktop/rootfs/usr/share/iulinux/profiles/ai/overlay/usr/bin/iulinux-ai-init" \
+    "${PROJECT_ROOT}/packaging/iulinux-desktop/rootfs/usr/share/iulinux/profiles/ai/overlay/usr/bin/iulinux-ai-info"
 do
     if [[ -x "${f}" ]]; then
         pass "Optional AI profile retains ${f##*/}"
@@ -159,8 +180,8 @@ while IFS= read -r test; do
     name="${test##*/}"
 
     case "${name}" in
-        test-ai-foundation.sh|test-ai-runtime.sh)
-            echo "[SKIP] ${name} (optional AI profile)"
+        test-ai-foundation.sh|test-ai-runtime.sh|test-containers.sh|test-developer.sh)
+            echo "[SKIP] ${name} (optional workstation software; qualify separately)"
             continue
             ;;
     esac
@@ -195,7 +216,7 @@ fi
 if [[ -f "${SHA}" ]]; then
     pass "ISO checksum file exists"
 
-    if (cd "${PROJECT_ROOT}" && sha256sum -c "build/$(basename "${SHA}")"); then
+    if (cd "${PROJECT_ROOT}/build" && sha256sum -c "$(basename "${SHA}")"); then
         pass "ISO SHA-256 verified"
     else
         fail "ISO SHA-256 mismatch"

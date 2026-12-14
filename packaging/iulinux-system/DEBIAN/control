@@ -1,11 +1,17 @@
 Package: iulinux-system
-Version: 0.1~alpha1-14
+Version: 0.2~beta2-1
 Architecture: all
 Maintainer: IULinux Project
 Section: metapackages
 Priority: important
-Depends: iulinux-release (= 0.1~alpha1-3), iulinux-update (= 0.1~alpha1-1), iulinux-repository (= 0.1~alpha1-1), iulinux-archive-keyring (>= 0.1~alpha1-3), iulinux-desktop (= 0.1~alpha1-10)
-Description: IULinux supported system metapackage
+Depends: iulinux-release (>= 0.2~beta2-1), iulinux-update (>= 0.1~alpha1-3), iulinux-repository (>= 0.1~alpha1-2), iulinux-archive-keyring (>= 0.1~alpha1-4), iulinux-desktop (>= 0.1~alpha1-56), python3, python3-dbus, python3-gi, pkexec, fwupd, finalrd, fdisk, openssl, file, rsync, git, tar, gzip, bzip2, xz-utils, zstd, zip, unzip, 7zip, libarchive-tools, cryptsetup, libfuse2t64, gnupg
+Breaks: iulinux-desktop (<< 0.1~alpha1-27)
+Replaces: iulinux-desktop (<< 0.1~alpha1-27)
+Description: IULinux supported system components
  Tracks the core IULinux components required for a supported installation.
  Upgrading this package allows existing installations to gain new mandatory
  IULinux components without reinstalling the operating system.
+ Includes an opt-in generic platform-profile coordinator and staged native adapters.
+ Protects boot-critical packages against destructive APT transaction plans.
+ Provides a read-only boot artifact inventory for post-update inspection.
+ Records advisory boot observations and administrator-confirmed boot evidence.

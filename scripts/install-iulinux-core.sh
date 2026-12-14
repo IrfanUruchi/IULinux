@@ -103,6 +103,7 @@ echo "[IULinux] Installing published IULinux core..."
     apt-get install \
         -y \
         --no-install-recommends \
+        --no-remove \
         "iulinux-system=${SYSTEM_VERSION}"
 
 echo

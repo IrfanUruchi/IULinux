@@ -63,7 +63,7 @@ EOF
 }
 
 
-write_besi_identity() {
+write_latitude_identity() {
     printf '%s\n' \
         'Dell Inc.' \
         >"$DMI/sys_vendor"
@@ -197,7 +197,7 @@ firmware_rc=${PIPESTATUS[1]}
 
 echo '--- Dell Latitude must not inherit ROG policy ---'
 
-write_besi_identity
+write_latitude_identity
 write_detected_mmio
 
 run_policy |
@@ -223,7 +223,7 @@ print(
 )
 '
 
-besi_rc=${PIPESTATUS[1]}
+latitude_rc=${PIPESTATUS[1]}
 
 
 echo '--- CPU mismatch must fail exact machine policy ---'
@@ -293,16 +293,16 @@ echo
 echo '=== TEST RESULT ==='
 
 printf \
-'rog=%s firmware=%s besi=%s cpu=%s capability=%s\n' \
+'rog=%s firmware=%s latitude=%s cpu=%s capability=%s\n' \
     "$rog_rc" \
     "$firmware_rc" \
-    "$besi_rc" \
+    "$latitude_rc" \
     "$cpu_rc" \
     "$capability_rc"
 
 if [[ "$rog_rc" -ne 0 ]] ||
    [[ "$firmware_rc" -ne 0 ]] ||
-   [[ "$besi_rc" -ne 0 ]] ||
+   [[ "$latitude_rc" -ne 0 ]] ||
    [[ "$cpu_rc" -ne 0 ]] ||
    [[ "$capability_rc" -ne 0 ]]; then
     exit 1

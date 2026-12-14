@@ -1,0 +1,242 @@
+#!/usr/bin/python3 -I
+"""Read-only inventory of the supported Ubuntu/IULinux GRUB boot layout.
+A complete inventory is not proof of bootability. Never repairs or mounts.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import stat
+import struct
+import subprocess
+import sys
+
+RELEASE = re.compile(r'[0-9][A-Za-z0-9.+~_-]{0,127}\Z')
+MAX_CONFIG = 16 * 1024 * 1024
+
+
+def probe(argv, timeout=45):
+    try:
+        # Only fixed absolute commands; do not inherit a user's PATH.
+        result = subprocess.run(argv, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=timeout,
+                                env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','LC_ALL':'C'},
+                                check=False)
+        return result.returncode
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def file_state(path):
+    try:
+        mode = path.lstat()
+        if not stat.S_ISREG(mode.st_mode) or mode.st_size == 0:
+            return 'invalid'
+        with path.open('rb') as stream:
+            if not stream.read(1):
+                return 'invalid'
+        return 'present'
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return 'unknown'
+
+
+def esp_mounted(mountinfo):
+    # Do not treat a populated but unmounted mountpoint as an ESP.
+    try:
+        lines = mountinfo.read_text().splitlines()
+    except OSError:
+        return None
+    matches = []
+    for line in lines:
+        before, sep, after = line.partition(' - ')
+        fields, fs = before.split(), after.split()
+        if sep and len(fields) >= 6 and fs and fields[4] == '/boot/efi':
+            matches.append(fs[0])
+    return len(matches) == 1 and matches[0] == 'vfat'
+
+
+def efi_variable(root, name):
+    path = root/'sys/firmware/efi/efivars'/(name+'-8be4df61-93ca-11d2-aa0d-00e098032b8c')
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(65537)
+        if not 4 <= len(data) <= 65536:
+            raise ValueError('invalid EFI variable size')
+        return data[4:]  # efivarfs attributes, not part of the value
+    except FileNotFoundError:
+        return None
+
+
+def current_efi_path(root):
+    """Return a lexical EFI file path, not a verified partition or trust chain."""
+    current = efi_variable(root, 'BootCurrent')
+    if current is None:
+        return None
+    if len(current) != 2:
+        raise ValueError('invalid BootCurrent')
+    option = efi_variable(root, 'Boot%04X' % int.from_bytes(current, 'little'))
+    if option is None or len(option) < 8:
+        raise ValueError('current boot option unavailable')
+    length = struct.unpack_from('<H', option, 4)[0]
+    start = next((i+2 for i in range(6, len(option)-1, 2) if option[i:i+2] == b'\0\0'), None)
+    if start is None or not length or start+length > len(option):
+        raise ValueError('invalid boot option device path')
+    end = start+length
+    paths = []
+    while start < end:
+        if start+4 > end:
+            raise ValueError('truncated EFI device path')
+        kind, subtype, size = struct.unpack_from('<BBH', option, start)
+        if size < 4 or start+size > end:
+            raise ValueError('invalid EFI device path node')
+        if (kind, subtype) == (4, 4):
+            raw = option[start+4:start+size]
+            if len(raw) < 2 or len(raw) % 2 or not raw.endswith(b'\0\0'):
+                raise ValueError('invalid EFI file path')
+            value = raw[:-2].decode('utf-16-le')
+            if '\0' in value:
+                raise ValueError('invalid EFI file path')
+            paths.append(value.lower())
+        start += size
+        if (kind, subtype) == (127, 255):
+            if size != 4 or start != end:
+                raise ValueError('invalid EFI path terminator')
+            break
+    else:
+        raise ValueError('missing EFI path terminator')
+    if len(paths) != 1:
+        raise ValueError('current EFI file path not uniquely established')
+    return paths[0]
+
+
+def inspect(root, running, arch, run=probe):
+    root = Path(root)
+    checks = []
+    kernels = []
+    def add(name, status, detail):
+        checks.append(dict(check=name, status=status, detail=detail))
+    def artifact(name, path):
+        state = file_state(path)
+        add(name, 'observed' if state == 'present' else 'unknown' if state == 'unknown' else 'attention', state)
+        return state == 'present'
+    def tool(name, argv):
+        code = run(argv)
+        add(name, 'unknown' if code is None else 'observed' if code == 0 else 'attention',
+            'tool unavailable or timed out' if code is None else 'check returned success' if code == 0 else 'check returned nonzero')
+        return code == 0
+
+    boot = root/'boot'
+    config = boot/'grub/grub.cfg'
+    text = None
+    config_ok = artifact('grub-config', config)
+    if config_ok:
+        try:
+            with config.open('rb') as stream:
+                data = stream.read(MAX_CONFIG + 1)
+            if len(data) > MAX_CONFIG:
+                raise ValueError('configuration exceeds limit')
+            text = data.decode('utf-8')
+        except (OSError, ValueError):
+            add('grub-config-readable','unknown','configuration not parsed')
+        config_ok = tool('grub-syntax', ['/usr/bin/grub-script-check', str(config)])
+    try:
+        versions = {p.name.removeprefix('vmlinuz-') for p in boot.glob('vmlinuz-*')}
+        versions |= {p.name.removeprefix('initrd.img-') for p in boot.glob('initrd.img-*')}
+        versions = {v for v in versions if RELEASE.fullmatch(v)}
+    except OSError:
+        versions = set()
+    if RELEASE.fullmatch(running):
+        versions.add(running)
+    else:
+        add('running-kernel','unknown','release not recognized')
+    if len(versions) > 64:
+        add('kernel-inventory','unknown','more than 64 kernel releases; inventory not complete')
+        versions = set(sorted(versions)[:63]) | ({running} if RELEASE.fullmatch(running) else set())
+    for version in sorted(versions):
+        image = artifact('kernel:'+version, boot/('vmlinuz-'+version))
+        initrd = boot/('initrd.img-'+version)
+        init = artifact('initramfs:'+version, initrd)
+        parsed = init and tool('initramfs-list:'+version, ['/usr/bin/lsinitramfs', str(initrd)])
+        modules = root/'lib/modules'/version
+        module_ok = artifact('module-index:'+version, modules/'modules.dep')
+        # Lexical references only, not a GRUB interpreter or menu-entry proof.
+        refs = text is not None and all(re.search(r'(?m)^\s*'+command+r'\s+[^\n]*?(?:/|\s)'+re.escape(filename)+r'(?=\s|[\'\";]|$)',text) for command,filename in ((r'linux(?:efi|16)?','vmlinuz-'+version),(r'initrd(?:efi|16)?','initrd.img-'+version)))
+        add('grub-references:'+version,'unknown' if text is None else 'observed' if refs else 'attention', 'lexical references only' if refs else 'kernel/initramfs references not established')
+        kernels.append({'release':version,'running':version==running,'artifacts_observed':bool(image and parsed and module_ok and refs and config_ok),'known_good':False})
+    if not any(k['running'] and k['artifacts_observed'] for k in kernels):
+        add('running-kernel-artifacts','attention','running release lacks complete observed artifacts')
+    fallback = [k['release'] for k in kernels if not k['running'] and k['artifacts_observed']]
+    add('fallback-candidates','observed' if fallback else 'attention','artifact candidates only; no successful-boot evidence' if fallback else 'no complete alternate candidate observed')
+    if (root/'sys/firmware/efi').is_dir():
+        boot_mode = 'uefi'
+        mounted = esp_mounted(root/'proc/self/mountinfo')
+        add('esp-mount','observed' if mounted else 'unknown' if mounted is None else 'attention','vfat mounted at /boot/efi' if mounted else 'expected ESP mount not established')
+        suffix = {'x86_64':'x64','aarch64':'aa64'}.get(arch)
+        if mounted and suffix:
+            efi = boot/'efi/EFI'
+            ubuntu = '\\efi\\ubuntu\\shim'+suffix+'.efi'
+            ubuntu_grub = '\\efi\\ubuntu\\grub'+suffix+'.efi'
+            native = '\\efi\\iulinux\\grub'+suffix+'.efi'
+            try:
+                selected = current_efi_path(root)
+            except (OSError, ValueError):
+                selected = ''
+            if selected == native:
+                add('efi-layout','observed','native IULinux direct GRUB path; partition identity not verified')
+                path = efi/'iulinux'/('grub'+suffix+'.efi')
+                present = artifact('efi-grub',path)
+                try:
+                    secure = efi_variable(root, 'SecureBoot')
+                except (OSError, ValueError):
+                    secure = None
+                if secure == b'\x00':
+                    add('efi-shim','observed','not required for observed direct GRUB layout with Secure Boot disabled')
+                    add('efi-signature-policy','observed','signature not required in current disabled Secure Boot state; trust not verified')
+                elif secure == b'\x01':
+                    add('efi-layout-security','unknown','direct GRUB with Secure Boot enabled; firmware trust not established')
+                    if present:
+                        tool('efi-signature-list:grub',['/usr/bin/sbverify','--list',str(path)])
+                else:
+                    add('efi-layout-security','unknown','Secure Boot state unavailable for direct GRUB layout')
+            elif selected in (ubuntu, ubuntu_grub) or (selected is None and not (efi/'iulinux').exists()):
+                add('efi-layout','observed','Ubuntu artifact layout; current partition identity not verified' if selected else 'Ubuntu artifact layout only; current boot entry unavailable')
+                vendor = efi/'ubuntu'
+                for prefix in ('shim','grub'):
+                    path = vendor/(prefix+suffix+'.efi')
+                    if artifact('efi-'+prefix,path):
+                        # Listing signatures is explicitly not trust-chain verification.
+                        tool('efi-signature-list:'+prefix,['/usr/bin/sbverify','--list',str(path)])
+            else:
+                add('efi-layout','unknown','current EFI entry unsupported, ambiguous or unreadable; no substitute boot path assumed')
+        elif mounted:
+            add('efi-layout','unknown','unsupported architecture')
+    else:
+        boot_mode = 'not-established'
+        add('boot-mode','unknown','UEFI runtime interface absent; BIOS boot sectors not checked')
+    return {'schema':1,'boot_mode':boot_mode,'checks':checks,'kernels':kernels,
+            'fallback_candidates':fallback,'bootability_verified':False,
+            'result':'attention' if any(x['status']=='attention' for x in checks) else 'incomplete' if any(x['status']=='unknown' for x in checks) else 'artifacts-observed'}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--json',action='store_true',help='emit structured diagnostic report')
+    args = parser.parse_args()
+    if os.geteuid()!=0:
+        print('Boot integrity inspection requires root to read the ESP and initramfs.',file=sys.stderr)
+        return 2
+    report = inspect(Path('/'),platform.release(),platform.machine())
+    if args.json:
+        print(json.dumps(report,indent=2))
+    else:
+        for item in report['checks']:
+            print(f"[{item['status'].upper()}] {item['check']}: {item['detail']}")
+        print('Result:',report['result'],'(bootability not verified)')
+    return {'artifacts-observed':0,'attention':1,'incomplete':2}[report['result']]
+
+if __name__=='__main__':
+    sys.exit(main())

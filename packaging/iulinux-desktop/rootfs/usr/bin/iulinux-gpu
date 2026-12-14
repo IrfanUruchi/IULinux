@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Compatibility command: use the same passive PCI/DRM inventory as Settings.
+set -Eeuo pipefail
+exec /usr/bin/python3 -I -B - "$@" <<'PYCODE'
+import runpy
+import shutil
+import subprocess
+import sys
+
+
+def main(args):
+    mode = args[0] if args else 'status'
+    active = args == ['status', '--active']
+    if (mode not in {'status', 'capabilities', 'hybrid', 'integrated', 'nvidia'}
+            or (len(args) > 1 and not active)):
+        print('Usage: iulinux-gpu status [--active] | capabilities | hybrid | integrated | nvidia', file=sys.stderr)
+        return 2
+    try:
+        inventory = runpy.run_path('/usr/lib/iulinux/iulinux-gpu-inventory')['inventory']()
+        devices = inventory['devices']
+        count = inventory['gpu_count']
+        vendors = {device['vendor_id'] for device in devices}
+    except (OSError, RuntimeError, KeyError, ValueError) as exc:
+        print(f'[FAIL] GPU inventory unavailable: {exc}', file=sys.stderr)
+        return 1
+    intel = '0x8086' in vendors
+    amd = '0x1002' in vendors
+    nvidia = '0x10de' in vendors
+    hybrid = nvidia and (intel or amd)
+    topology = ('no GPU detected' if count == 0 else 'single-GPU' if count == 1
+                else 'hybrid graphics' if hybrid else 'multi-GPU')
+    if mode in {'hybrid', 'integrated', 'nvidia'}:
+        if count <= 1:
+            print('[FAIL] GPU switching is unavailable on this system.', file=sys.stderr)
+            print(f'[INFO] Detected topology: {topology}', file=sys.stderr)
+            return 10
+        if not hybrid:
+            print('[FAIL] No supported hybrid NVIDIA topology detected.', file=sys.stderr)
+            return 11
+        print('[FAIL] GPU switching backend has not been runtime-verified by this compatibility command.', file=sys.stderr)
+        print(f'[INFO] Requested mode: {mode}', file=sys.stderr)
+        print('[INFO] No graphics state was changed. Use IULinux Settings for supported graphics transitions.', file=sys.stderr)
+        return 12
+    if mode == 'capabilities':
+        print('============================================')
+        print(' IULinux Graphics Capabilities')
+        print('============================================')
+        print(f'GPU count:          {count}')
+        for label, present in [('Intel GPU', intel), ('AMD GPU', amd), ('NVIDIA GPU', nvidia)]:
+            print(f'{label + ":":20}{"yes" if present else "no"}')
+        for label, tool in [('NVIDIA userspace', 'nvidia-smi'), ('PRIME selector', 'prime-select'), ('ASUS gfx backend', 'supergfxctl')]:
+            print(f'{label + ":":20}{"available" if shutil.which(tool) else "unavailable"}')
+        print('Switch backend:     ' + ('none required' if count <= 1 else 'detection only; see IULinux Settings' if hybrid else 'unsupported topology'))
+        print('Switching modes:    ' + ('unavailable' if count <= 1 or not hybrid else 'detection only'))
+        return 0
+    print('============================================')
+    print(' IULinux Graphics')
+    print('============================================')
+    print('Detected GPUs:')
+    for device in devices:
+        print(f"  {device['pci_address']} {device['vendor']} [{device['vendor_id']}:{device['device_id']}] "
+              f"driver={device['kernel_driver'] or 'unbound'} runtime={device['runtime_pm_status']}")
+    print(f'GPU count:  {count}')
+    print(f'Topology:   {topology}')
+    print('Switching:  ' + ('unavailable' if count <= 1 else 'capability detection pending'))
+    if active:
+        print('[INFO] Active renderer query may wake sleeping GPUs.', flush=True)
+        executable = shutil.which('glxinfo')
+        if executable:
+            try:
+                result = subprocess.run([executable, '-B'], capture_output=True, text=True,
+                                        timeout=5, check=False)
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        if line.startswith('OpenGL renderer string:'):
+                            print('Renderer:   ' + line.partition(':')[2].strip())
+                            break
+                    else:
+                        print('Renderer:   unavailable')
+                else:
+                    print('Renderer:   unavailable')
+            except (OSError, subprocess.TimeoutExpired):
+                print('Renderer:   unavailable')
+        else:
+            print('Renderer:   unavailable (glxinfo missing)')
+    else:
+        print('Renderer:   not queried (use status --active)')
+    return 0
+
+
+raise SystemExit(main(sys.argv[1:]))
+PYCODE

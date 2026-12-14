@@ -16,7 +16,7 @@ widgetStyle=Breeze
 contrast=4
 AutomaticLookAndFeel=false
 DefaultDarkLookAndFeel=com.iulinux.desktop
-AnimationDurationFactor=1.10
+AnimationDurationFactor=0.85
 
 SingleClick=false
 SmoothScroll=true

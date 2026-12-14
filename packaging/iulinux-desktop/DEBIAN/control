@@ -1,11 +1,11 @@
 Package: iulinux-desktop
-Version: 0.1~alpha1-10
+Version: 0.1~alpha1-56
 Architecture: all
 Maintainer: IULinux Project
 Section: kde
 Priority: important
-Depends: plasma-desktop, plasma-workspace, ptyxis, resources, switcheroo-control, pkexec, xdg-terminal-exec, power-profiles-daemon, python3-dbus, python3-gi, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtqml, python3-pyside6.qtquick, python3-pyside6.qtquickcontrols2, qml6-module-org-kde-kirigami, qml6-module-org-kde-plasma-plasma5support, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-layouts, qml6-module-qtquick-window, cifs-utils, kde-spectacle, pulseaudio-utils, appstream, gir1.2-appstream-1.0
-Conflicts: konsole, plasma-systemmonitor
+Pre-Depends: python3
+Depends: iulinux-update (>= 0.1~alpha1-3), fwupd, plasma-discover, plasma-discover-backend-fwupd, unattended-upgrades, sddm, kwin-wayland, layer-shell-qt, plasma-desktop, plasma-workspace, ptyxis, resources, switcheroo-control, pkexec, xdg-terminal-exec, power-profiles-daemon, python3-dbus, python3-gi, python3-pyside6.qtcore, python3-pyside6.qtgui, python3-pyside6.qtqml, python3-pyside6.qtquick, python3-pyside6.qtquickcontrols2, qml6-module-org-kde-kirigami, qml6-module-org-kde-plasma-plasma5support, qml6-module-qtquick, qml6-module-qtquick-controls, qml6-module-qtquick-layouts, qml6-module-qtquick-window, cifs-utils, kde-spectacle, pulseaudio-utils, packagekit, appstream, gir1.2-appstream-1.0, kde-config-screenlocker, kscreen, plasma-integration, kde-style-breeze, xdg-desktop-portal, xdg-desktop-portal-kde, kde-config-gtk-style, breeze-gtk-theme, ark
 Description: IULinux desktop integration
  Provides the supported IULinux Plasma desktop integration, including the
  IULinux global theme and panel layout, desktop defaults, IULinux Settings,

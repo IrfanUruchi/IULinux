@@ -1,0 +1,20 @@
+IULinux boot integrity inventory (read-only)
+
+After a completed package update, on the installed IULinux system (not a live
+session, container, chroot or source host), run:
+  sudo /usr/lib/iulinux/iulinux-boot-integrity --json
+Exit 0 means the supported artifact checks returned observations, 1 means an
+attention condition exists, 2 means incomplete inspection (or insufficient
+privilege). Neither exit 0 nor an alternate kernel candidate proves bootability.
+
+The checker inspects nonempty readable kernel/initramfs/module-index files,
+lsinitramfs listing success, grub-script-check syntax and lexical references.
+It checks the expected mounted vfat ESP and Ubuntu shim/GRUB files on supported
+UEFI architectures. sbverify --list lists embedded signatures only; it does
+not validate trust, SBAT revocation, firmware boot entries or Secure Boot state.
+An alternate candidate is never labeled known-good without successful boot
+history. The checker does not validate BIOS boot sectors, GRUB root resolution,
+all initramfs dependencies or kernel image signatures. It does not mount,
+repair, install, reboot or authorize removal of old kernels. An advisory APT post hook
+is provided by iulinux-boot-recovery. Run manually after successful completion,
+before rebooting, if the observation is missing or incomplete.

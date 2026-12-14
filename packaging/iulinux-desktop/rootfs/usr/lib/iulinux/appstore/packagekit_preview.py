@@ -11,7 +11,8 @@ import subprocess
 from gi.repository import Gio, GLib
 from packagekit_client import resolve, PACKAGE_RE, SERVICE, ROOT, TRANSACTION
 
-SIMULATE = 4  # PackageKit TransactionFlag.SIMULATE, proven on Besi
+SIMULATE = 4  # PackageKit TransactionFlag.SIMULATE, verified on a Dell Latitude 5420
+ONLY_TRUSTED = 1 << 1
 SUCCESS = 1
 
 
@@ -95,7 +96,7 @@ def preview_install(package):
         # SIMULATE must never be zero: this is the ONLY InstallPackages call.
         tx.call(
             "InstallPackages",
-            GLib.Variant("(tas)", (SIMULATE, [package_id])),
+            GLib.Variant("(tas)", (SIMULATE | ONLY_TRUSTED, [package_id])),
             Gio.DBusCallFlags.NONE, 35000, None, on_called)
         loop.run()
     finally:
@@ -126,8 +127,7 @@ def preview_install(package):
 
 
 
-# Removals intentionally remain SIMULATION ONLY. Do not add a non-simulated
-# branch here; real operations belong in a separately gated VM-test adapter.
+# This helper is simulation-only; real removal belongs in the gated apply worker.
 PK_INFO_INSTALLED = 1
 PK_INFO_REMOVING = 13
 PROTECTED_NAMES = frozenset({
@@ -135,23 +135,31 @@ PROTECTED_NAMES = frozenset({
     "dolphin", "systemsettings", "sddm", "grub-common", "init", "bash",
     "coreutils", "libc6", "login", "passwd", "systemd", "systemd-sysv",
     "ubuntu-minimal", "ubuntu-standard", "ubuntu-desktop",
+    "kwin-wayland", "kwin-x11", "kde-config-screenlocker", "layer-shell-qt",
+    "ptyxis", "resources", "switcheroo-control", "pkexec", "xdg-terminal-exec",
+    "network-manager", "dbus", "dbus-broker", "appstream", "gir1.2-appstream-1.0",
+    "power-profiles-daemon", "tuned", "tuned-ppd", "udisks2", "fwupd",
+    "unattended-upgrades", "ubuntu-keyring", "ca-certificates",
 })
-PROTECTED_PREFIXES = ("iulinux-", "linux-image-", "linux-modules-", "grub-", "plasma-")
+PROTECTED_PREFIXES = ("iulinux-", "linux-image-", "linux-modules-", "linux-generic",
+                      "linux-headers-", "linux-firmware", "grub-", "shim-", "plasma-",
+                      "kwin-", "systemd-", "packagekit-", "polkit-", "python3-pyside6.",
+                      "qml6-module-", "nvidia-driver-", "nvidia-kernel-")
 
 
 def _dpkg_status(package):
     result = subprocess.run(
         ["/usr/bin/dpkg-query", "-W",
-         "-f=${Status}\t${Version}\t${Architecture}\t${Essential}\t${Protected}", package],
+         "-f=${Status}\t${Version}\t${Architecture}\t${Essential}\t${Protected}\t${Priority}", package],
         capture_output=True, text=True, timeout=7, check=False,
     )
     fields = result.stdout.rstrip("\n").split("\t")
-    if result.returncode != 0 or len(fields) != 5:
+    if result.returncode != 0 or len(fields) != 6:
         raise RuntimeError("Unable to verify installed dpkg identity")
     if fields[0] != "install ok installed" or not fields[1] or not fields[2]:
         raise RuntimeError("Package is not installed")
-    if fields[3].strip().lower() == "yes" or fields[4].strip().lower() == "yes":
-        raise RuntimeError("Essential or protected package cannot be removed")
+    if fields[3].strip().lower() == "yes" or fields[4].strip().lower() == "yes" or fields[5].strip().lower() in {"required", "important"}:
+        raise RuntimeError("Essential, protected, required or important package cannot be removed")
     return fields[1], fields[2]
 
 
@@ -267,6 +275,9 @@ def main():
     try:
         result = (preview_install(args.preview_install) if args.preview_install is not None
                   else preview_remove(args.preview_remove))
+        # Apply the same plan validation before showing a confirmation.
+        from packagekit_apply import validate_plan
+        validate_plan(result["action"], result["requested_package"], result, result)
     except (GLib.Error, RuntimeError, ValueError, OSError, KeyError, subprocess.SubprocessError) as exc:
         print("[ERROR] Preview unavailable: " + str(exc), file=sys.stderr)
         return 1

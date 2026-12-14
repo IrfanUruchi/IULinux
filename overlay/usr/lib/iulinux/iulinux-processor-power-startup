@@ -1,0 +1,185 @@
+#!/usr/bin/python3 -I
+"""Explicit root opt-in startup restoration; delegates writes to the existing writer."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+
+STATE_DIR = Path('/var/lib/iulinux-processor-power')
+STATE = STATE_DIR / 'startup.json'
+WRITER = '/usr/lib/iulinux/iulinux-processor-power-control'
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(',', ':'), allow_nan=False).encode()
+
+
+def identity(report, machine_id):
+    if not isinstance(machine_id, str) or len(machine_id) != 32 or any(c not in '0123456789abcdef' for c in machine_id) or machine_id == '0' * 32:
+        raise ValueError('Invalid machine ID')
+    policy = report['policy']
+    if policy['session_control'].get('startup_restore_opt_in') is not True:
+        raise ValueError('Startup restoration not authorized by this policy')
+    if report.get('policy_match') is not True or report.get('firmware_validated') is not True:
+        raise ValueError('Hardware or firmware not matched')
+    machine, backend = report['machine'], report['backend']
+    if not isinstance(machine, dict) or not isinstance(backend, dict) or not machine.get('bios_version') or not backend.get('backend_id'):
+        raise ValueError('Incomplete hardware identity')
+    if not isinstance(report.get('policy_id'), str) or not report['policy_id']:
+        raise ValueError('Missing policy identity')
+    return hashlib.sha256(canonical([machine_id, machine, backend, report['policy_id'], policy])).hexdigest()
+
+
+def validate_pair(api, report, status, p1, p2):
+    if type(p1) is not int or type(p2) is not int or not 0 < p1 <= p2:
+        raise ValueError('Invalid whole-watt pair')
+    specs = api['custom_spec'](report, status)
+    api['validate_custom_value'](p1, specs['pl1_w'], 'Sustained power')
+    api['validate_custom_value'](p2, specs['pl2_w'], 'Short-term power')
+    return p1, p2
+
+
+def record_values(record, fingerprint):
+    if not isinstance(record, dict) or set(record) != {'version', 'identity', 'pl1_w', 'pl2_w'} or type(record['version']) is not int or record['version'] != 1 or record['identity'] != fingerprint:
+        raise ValueError('Saved startup configuration does not match current hardware/policy')
+    return record['pl1_w'], record['pl2_w']
+
+
+def secure_dir(create=False):
+    for parent in reversed(STATE_DIR.parents):
+        st = parent.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise ValueError('Unsafe state ancestor: ' + str(parent))
+    if create:
+        STATE_DIR.mkdir(mode=0o700, exist_ok=True)
+    st = STATE_DIR.lstat()
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != 0 or stat.S_IMODE(st.st_mode) != 0o700:
+        raise ValueError('Unsafe startup state directory')
+
+
+def read_state():
+    secure_dir()
+    fd = os.open(STATE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600 or st.st_size > 4096:
+            raise ValueError('Unsafe startup state file')
+        return json.loads(f.read(4097))
+
+
+def sync_dir():
+    fd = os.open(STATE_DIR, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def save_state(record):
+    secure_dir(create=True)
+    fd, name = tempfile.mkstemp(dir=STATE_DIR, prefix='.startup-')
+    try:
+        with os.fdopen(fd, 'wb') as f:
+            f.write(canonical(record) + b'\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(name, STATE)
+        sync_dir()
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def current_pair(api, domain):
+    paths = [api['control_path'](domain, api['constraint_for_role'](domain, role)[1]) for role in ('sustained', 'short-term')]
+    if paths[0].resolve() == paths[1].resolve():
+        raise ValueError('Aliased control paths')
+    return tuple(api['read_limit'](p) for p in paths)
+
+
+def operate(api, op, args):
+    if op == 'forget':
+        if not STATE_DIR.exists() and not STATE_DIR.is_symlink():
+            print('No startup record')
+            return
+        secure_dir()
+        STATE.unlink(missing_ok=True)
+        sync_dir()
+        print('Startup record removed; active limits unchanged')
+        return
+    report, _, _ = api['require_policy']()
+    status, domain = api['require_status'](report)
+    fp = identity(report, Path('/etc/machine-id').read_text().strip())
+    if op == 'remember':
+        p1, p2 = validate_pair(api, report, status, *(int(x) for x in args))
+        if current_pair(api, domain) != (p1 * 1000000, p2 * 1000000):
+            raise ValueError('Requested pair does not match actual current hardware readback; Apply first')
+        save_state(dict(version=1, identity=fp, pl1_w=p1, pl2_w=p2))
+        print(f'Explicit startup record saved: {p1}/{p2} W; no hardware writes')
+        return
+    p1, p2 = validate_pair(api, report, status, *record_values(read_state(), fp))
+    if op == 'check':
+        print(f'Startup record valid: {p1}/{p2} W; no hardware writes')
+        return
+    api['apply_target'](report, domain, p1, p2, 'startup-restore')
+
+
+def authorize_command(uid, via_pkexec, argv):
+    if uid != 0:
+        raise ValueError('Administrator authorization required')
+    lengths = {'remember': 3, 'check': 1, 'restore': 1, 'forget': 1, 'enable': 3, 'disable': 1}
+    if not argv or lengths.get(argv[0]) != len(argv):
+        raise ValueError('Invalid startup restoration command')
+    if via_pkexec and argv[0] not in {'enable', 'disable'}:
+        raise ValueError('GUI authorization is limited to enabling/disabling startup restoration')
+    if len(argv) == 3 and any(not v.isascii() or not v.isdecimal() or len(v) > 9 for v in argv[1:]):
+        raise ValueError('Invalid whole-watt pair')
+
+
+def set_service(enabled):
+    # Never start or stop the service while holding the shared writer lock.
+    result = subprocess.run(['/usr/bin/systemctl', 'enable' if enabled else 'disable',
+                             'iulinux-processor-power-startup.service'],
+                            env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C'},
+                            capture_output=True, text=True, timeout=30, check=False)
+    if result.returncode != 0:
+        raise ValueError('Unable to change startup service: ' + result.stderr.strip())
+
+
+def dispatch(api, op, args):
+    if op == 'enable':
+        # remember checks fresh hardware, policy, and exact current readback.
+        operate(api, 'remember', args)
+        set_service(True)
+        print('Startup restoration enabled; active limits unchanged')
+    elif op == 'disable':
+        # Remove authorization before disabling the unit, even if unit disable fails.
+        operate(api, 'forget', [])
+        set_service(False)
+        print('Startup restoration disabled; active limits unchanged')
+    else:
+        operate(api, op, args)
+
+
+def main():
+    authorize_command(os.geteuid(), 'PKEXEC_UID' in os.environ, sys.argv[1:])
+    if any(k.startswith('IULINUX_PROCESSOR_POWER_') for k in os.environ):
+        raise ValueError('Test overrides forbidden for startup restoration')
+    api = runpy.run_path(WRITER)
+    with api['LOCK_PATH'].open('a+') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        dispatch(api, sys.argv[1], sys.argv[2:])
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, OSError, KeyError, TypeError, subprocess.TimeoutExpired) as exc:
+        print(f'IULinux startup restoration refused: {exc}', file=sys.stderr)
+        sys.exit(1)

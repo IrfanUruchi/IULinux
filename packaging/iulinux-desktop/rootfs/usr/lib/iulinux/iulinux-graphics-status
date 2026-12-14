@@ -135,17 +135,14 @@ def switcheroo_state():
 
         interface = "net.hadess.SwitcherooControl"
 
-        result["available"] = True
-        result["dual_gpu"] = bool(
-            props.Get(interface, "HasDualGpu")
-        )
-
+        dual_gpu = bool(props.Get(interface, "HasDualGpu"))
         raw_gpus = props.Get(interface, "GPUs")
+        devices = []
 
         for index, raw in enumerate(raw_gpus):
             gpu = plain(raw)
 
-            result["gpus"].append(
+            devices.append(
                 {
                     "index": index,
                     "name": str(gpu.get("Name", "GPU")),
@@ -154,6 +151,7 @@ def switcheroo_state():
                 }
             )
 
+        result.update(available=True, dual_gpu=dual_gpu, gpus=devices)
     except Exception:
         pass
 
@@ -204,6 +202,9 @@ def asus_armoury_state():
         return result
 
     if mux_possible != {"0", "1"}:
+        return result
+
+    if dgpu_current not in {"0", "1"} or mux_current not in {"0", "1"}:
         return result
 
     result["available"] = True

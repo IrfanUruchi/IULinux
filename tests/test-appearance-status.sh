@@ -58,7 +58,7 @@ case "$file|$group|$key" in
     "kdeglobals|General|ColorScheme")
         echo IULinuxDark
         ;;
-    "kdeglobals|General|widgetStyle")
+    "kdeglobals|KDE|widgetStyle")
         echo Breeze
         ;;
     "kdeglobals|Icons|Theme")
@@ -191,13 +191,14 @@ echo '--- system-default fallback without kreadconfig6 ---'
 cat >"$TMP/xdg/kdeglobals" <<'EOF'
 [General]
 ColorScheme=BreezeLight
-widgetStyle=Breeze
+widgetStyle=IncorrectLegacyStyle
 font=Inter,11,-1,5,50,0,0,0,0,0
 
 [Icons]
 Theme=breeze
 
 [KDE]
+widgetStyle=Breeze
 LookAndFeelPackage=org.kde.breeze.desktop
 EOF
 

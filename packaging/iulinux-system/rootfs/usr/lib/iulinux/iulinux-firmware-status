@@ -1,0 +1,942 @@
+#!/usr/bin/python3
+
+import argparse
+from collections import Counter
+import json
+import re
+import os
+import subprocess
+import time
+from pathlib import Path
+
+
+SCHEMA_VERSION = 1
+
+FWUPDMGR = os.environ.get(
+    "IULINUX_FWUPDMGR",
+    "/usr/bin/fwupdmgr",
+)
+
+
+def executable(path):
+    return (
+        Path(path).is_file()
+        and os.access(
+            path,
+            os.X_OK,
+        )
+    )
+
+
+def now_seconds():
+    override = os.environ.get(
+        "IULINUX_NOW",
+        "",
+    ).strip()
+
+    if override:
+        try:
+            return int(
+                override
+            )
+        except Exception:
+            pass
+
+    return int(
+        time.time()
+    )
+
+
+def run(command, timeout=12.0):
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+
+        return {
+            "returncode":
+                result.returncode,
+            "stdout":
+                result.stdout,
+            "stderr":
+                result.stderr,
+        }
+
+    except Exception as exc:
+        return {
+            "returncode": -1,
+            "stdout": "",
+            "stderr": str(exc),
+        }
+
+
+def decode_first_json(text):
+    if not isinstance(
+        text,
+        str,
+    ):
+        return (
+            None,
+            False,
+        )
+
+    stripped = text.lstrip()
+
+    if not stripped:
+        return (
+            None,
+            False,
+        )
+
+    try:
+        decoder = json.JSONDecoder()
+
+        value, end = decoder.raw_decode(
+            stripped
+        )
+
+        trailing = bool(
+            stripped[
+                end:
+            ].strip()
+        )
+
+        return (
+            value,
+            trailing,
+        )
+
+    except Exception:
+        return (
+            None,
+            False,
+        )
+
+
+def query_json(arguments):
+    if not executable(
+        FWUPDMGR
+    ):
+        return {
+            "ok": False,
+            "data": None,
+            "returncode": 127,
+            "stderr": "fwupdmgr unavailable",
+            "trailing_output": False,
+        }
+
+    result = run(
+        [
+            FWUPDMGR,
+            "--json",
+            *arguments,
+        ]
+    )
+
+    data, trailing = decode_first_json(
+        result[
+            "stdout"
+        ]
+    )
+
+    # fwupdmgr documents 2 as a successful no-action result. Accept it
+    # only for get-updates and only with an empty result, not arbitrary JSON.
+    no_updates = (
+        arguments[-1:] == ["get-updates"]
+        and result["returncode"] == 2
+        and (not result["stdout"].strip() or data == {"Devices": []})
+    )
+    if no_updates:
+        data = {"Devices": []}
+    field = "Remotes" if arguments[-1:] == ["get-remotes"] else "Devices"
+    valid = (isinstance(data, dict) and isinstance(data.get(field), list)
+             and all(isinstance(item, dict) for item in data[field]))
+    return {
+        "ok": (result["returncode"] == 0 or no_updates) and valid,
+        "data":
+            data
+            if isinstance(
+                data,
+                dict,
+            )
+            else None,
+        "returncode":
+            result["returncode"],
+        "stderr":
+            result["stderr"].strip(),
+        "trailing_output":
+            trailing,
+    }
+
+
+def remote_report(remotes):
+    report = {
+        "enabled_count": 0,
+        "lvfs_enabled": False,
+        "lvfs_testing_enabled": False,
+        "metadata_state": "unknown",
+        "metadata_age_seconds": None,
+        "refresh_interval_seconds": None,
+        "metadata_fresh": None,
+    }
+
+    now = now_seconds()
+
+    for remote in remotes:
+        if not isinstance(
+            remote,
+            dict,
+        ):
+            continue
+
+        enabled = remote.get("Enabled") is True
+
+        remote_id = str(
+            remote.get(
+                "Id",
+                "",
+            )
+        )
+
+        if enabled:
+            report[
+                "enabled_count"
+            ] += 1
+
+        if remote_id == "lvfs":
+            report[
+                "lvfs_enabled"
+            ] = enabled
+
+            if not enabled:
+                continue
+
+            try:
+                mtime = int(
+                    remote.get(
+                        "Mtime",
+                        -1,
+                    )
+                )
+            except Exception:
+                mtime = -1
+
+            try:
+                interval = int(
+                    remote.get(
+                        "RefreshInterval",
+                        0,
+                    )
+                )
+            except Exception:
+                interval = 0
+
+            report[
+                "refresh_interval_seconds"
+            ] = (
+                interval
+                if interval > 0
+                else None
+            )
+
+            if mtime <= 0:
+                report[
+                    "metadata_state"
+                ] = "unknown"
+
+                continue
+
+            age = (
+                now
+                - mtime
+            )
+
+            if age < 0:
+                report[
+                    "metadata_state"
+                ] = "unknown"
+
+                continue
+
+            report[
+                "metadata_age_seconds"
+            ] = age
+
+            if interval > 0:
+                fresh = (
+                    age <= interval
+                )
+
+                report[
+                    "metadata_fresh"
+                ] = fresh
+
+                report[
+                    "metadata_state"
+                ] = (
+                    "fresh"
+                    if fresh
+                    else "stale"
+                )
+
+            else:
+                report[
+                    "metadata_state"
+                ] = "available"
+
+        elif remote_id == "lvfs-testing":
+            report[
+                "lvfs_testing_enabled"
+            ] = enabled
+
+    return report
+
+
+def first_string_list(value):
+    if not isinstance(
+        value,
+        list,
+    ):
+        return []
+
+    return [
+        str(item)
+        for item in value
+        if isinstance(
+            item,
+            (
+                str,
+                int,
+            ),
+        )
+    ]
+
+
+def secure_boot_state(efi=Path('/sys/firmware/efi')):
+    """Observed EFI variable only; not a signature or trust-chain check."""
+    if not efi.is_dir():
+        return "efi-not-visible"
+    path = efi / 'efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c'
+    try:
+        with path.open('rb') as stream:
+            data = stream.read(6)
+    except OSError:
+        return "unknown"
+    if len(data) != 5 or data[4] not in (0, 1):
+        return "unknown"
+    return "enabled" if data[4] == 1 else "disabled"
+
+
+def activation_pending(device):
+    # UpdateState is a state, unlike the needs-reboot capability flag.
+    state = device.get('UpdateState')
+    return (isinstance(state, str) and state.lower() in ('pending', 'needs-reboot')
+            or 'update-pending' in first_string_list(device.get('Problems', []))
+            or 'needs-activation' in first_string_list(device.get('Flags', [])))
+
+
+def revocation_sensitive(device, release):
+    protocols = first_string_list(device.get('Protocols', [])) + [str(release.get('Protocol', ''))]
+    plugin = str(device.get('Plugin', '')).lower().replace('_', '-')
+    return (plugin in ('uefi-dbx', 'uefi-db', 'uefi-kek', 'uefi-pk', 'uefi-sbat')
+            or any(re.match(r'^org\.uefi\.(?:dbx|db|kek|pk|sbat)(?:[0-9]+|[.].*)?$', x.lower())
+                   for x in protocols))
+
+
+def release_report(device):
+    releases = device.get(
+        "Releases",
+        [],
+    )
+
+    if not isinstance(
+        releases,
+        list,
+    ) or not releases:
+        return None
+
+    release = releases[0]
+
+    if not isinstance(
+        release,
+        dict,
+    ):
+        return None
+
+    flags = set(
+        first_string_list(
+            device.get(
+                "Flags",
+                [],
+            )
+        )
+    )
+
+    release_flags = set(
+        first_string_list(
+            release.get(
+                "Flags",
+                [],
+            )
+        )
+    )
+
+    problems = first_string_list(
+        device.get(
+            "Problems",
+            [],
+        )
+    )
+
+    protocols = first_string_list(
+        device.get(
+            "Protocols",
+            [],
+        )
+    )
+
+    issues = first_string_list(
+        release.get(
+            "Issues",
+            [],
+        )
+    )
+
+    raw_component = release.get("AppstreamId")
+    component_id = raw_component.strip() if isinstance(raw_component, str) else ""
+
+    trusted_metadata = (
+        "trusted-metadata"
+        in release_flags
+    )
+
+    is_upgrade = (
+        "is-upgrade"
+        in release_flags
+    )
+
+    supported = (
+        "supported"
+        in flags
+    )
+
+    reasons = []
+    if not re.fullmatch(r"[A-Za-z0-9._+-]{1,180}", component_id):
+        reasons.append("Invalid or missing AppStream identifier")
+    if not device.get("DeviceId") or not release.get("Version"):
+        reasons.append("Missing device or release identity")
+    if not supported or "updatable" not in flags:
+        reasons.append("Device not currently marked supported and updatable")
+    if not trusted_metadata or not is_upgrade:
+        reasons.append("Release not marked trusted metadata and upgrade")
+    if release.get("RemoteId") != "lvfs":
+        reasons.append("Not from the stable LVFS remote")
+    if problems:
+        reasons.append("fwupd reports device problems: " + ", ".join(problems))
+    if "needs-activation" in flags or "needs-shutdown" in flags:
+        reasons.append("Existing activation or shutdown requirement; inspect in fwupd")
+    if activation_pending(device):
+        reasons.append("Firmware activation or reboot already pending")
+    sensitive = revocation_sensitive(device, release)
+    if sensitive:
+        reasons.append("Secure Boot database update: review bootloader and EFI compatibility with native fwupd first")
+    reviewable = not reasons
+
+    return {
+        "secure_boot_database": sensitive,
+        "name":
+            str(
+                device.get(
+                    "Name",
+                    "Firmware",
+                )
+            ),
+        "device_id":
+            str(
+                device.get(
+                    "DeviceId",
+                    "",
+                )
+            ),
+        "vendor":
+            str(
+                device.get(
+                    "Vendor",
+                    "",
+                )
+            ),
+        "installed_version":
+            str(
+                device.get(
+                    "Version",
+                    "Unknown",
+                )
+            ),
+        "available_version":
+            str(
+                release.get(
+                    "Version",
+                    "Unknown",
+                )
+            ),
+        "component_id":
+            component_id,
+        "release_id":
+            str(
+                release.get(
+                    "ReleaseId",
+                    "",
+                )
+            ),
+        "remote_id":
+            str(
+                release.get(
+                    "RemoteId",
+                    "",
+                )
+            ),
+        "protocol":
+            str(
+                release.get(
+                    "Protocol",
+                    protocols[0]
+                    if protocols
+                    else "",
+                )
+            ),
+        "summary":
+            str(
+                release.get(
+                    "Summary",
+                    "",
+                )
+            ),
+        "require_ac":
+            "require-ac"
+            in flags,
+        "needs_reboot":
+            "needs-reboot"
+            in flags,
+        "supported":
+            supported,
+        "signed_payload":
+            "signed-payload"
+            in flags,
+        "trusted_metadata":
+            trusted_metadata,
+        "is_upgrade":
+            is_upgrade,
+        "reviewable":
+            reviewable,
+        "review_blockers": reasons,
+        "size":
+            safe_nonnegative_int(
+                release.get(
+                    "Size",
+                    0,
+                )
+                or 0
+            ),
+        "install_duration":
+            safe_nonnegative_int(
+                release.get(
+                    "InstallDuration",
+                    device.get(
+                        "InstallDuration",
+                        0,
+                    ),
+                )
+                or 0
+            ),
+        "issues":
+            issues,
+        "problems":
+            problems,
+    }
+
+
+def safe_nonnegative_int(value):
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def build_report():
+    base = {
+        "schema_version":
+            SCHEMA_VERSION,
+        "available":
+            False,
+        "provider":
+            "fwupd",
+        "service_version":
+            "",
+        "device_count":
+            0,
+        "supported_device_count":
+            0,
+        "update_count":
+            0,
+        "updates":
+            [],
+        "lvfs_enabled":
+            False,
+        "lvfs_testing_enabled":
+            False,
+        "enabled_remote_count":
+            0,
+        "metadata_state":
+            "unavailable",
+        "metadata_age_seconds":
+            None,
+        "refresh_interval_seconds":
+            None,
+        "metadata_fresh":
+            None,
+        "remotes_trailing_output":
+            False,
+        "query_error":
+            "",
+        "reviewable_count": 0,
+        "refresh_result": "",
+        "secure_boot_state": secure_boot_state(),
+        "pending_activation_count": None,
+    }
+
+    if not executable(FWUPDMGR):
+        base["query_error"] = "fwupdmgr unavailable"
+        return base
+
+    version_result = run(
+        [
+            FWUPDMGR,
+            "--version",
+        ]
+    )
+
+    if version_result[
+        "returncode"
+    ] == 0:
+        for line in version_result[
+            "stdout"
+        ].splitlines():
+            line = line.strip()
+
+            if (
+                "org.freedesktop.fwupd"
+                in line
+            ):
+                parts = line.split()
+
+                if parts:
+                    base[
+                        "service_version"
+                    ] = parts[-1]
+
+    remotes_result = query_json(
+        [
+            "get-remotes",
+        ]
+    )
+
+    devices_result = query_json(
+        [
+            "get-devices",
+        ]
+    )
+
+    updates_result = query_json(
+        [
+            "--no-metadata-check",
+            "get-updates",
+        ]
+    )
+
+    base[
+        "remotes_trailing_output"
+    ] = bool(
+        remotes_result[
+            "trailing_output"
+        ]
+    )
+
+    devices_data = (
+        devices_result[
+            "data"
+        ]
+        if devices_result[
+            "ok"
+        ]
+        else {}
+    )
+
+    remotes_data = (
+        remotes_result[
+            "data"
+        ]
+        if remotes_result[
+            "ok"
+        ]
+        else {}
+    )
+
+    updates_data = (
+        updates_result[
+            "data"
+        ]
+        if updates_result[
+            "ok"
+        ]
+        else {}
+    )
+
+    devices = devices_data.get(
+        "Devices",
+        [],
+    )
+
+    if not isinstance(
+        devices,
+        list,
+    ):
+        devices = []
+
+    base[
+        "device_count"
+    ] = len(
+        devices
+    )
+
+    base[
+        "supported_device_count"
+    ] = sum(
+        1
+        for device in devices
+        if isinstance(
+            device,
+            dict,
+        )
+        and "supported"
+        in set(
+            first_string_list(
+                device.get(
+                    "Flags",
+                    [],
+                )
+            )
+        )
+    )
+
+    remotes = remotes_data.get(
+        "Remotes",
+        [],
+    )
+
+    if not isinstance(
+        remotes,
+        list,
+    ):
+        remotes = []
+
+    remote_state = remote_report(
+        remotes
+    )
+
+    base.update(
+        {
+            "lvfs_enabled":
+                remote_state[
+                    "lvfs_enabled"
+                ],
+            "lvfs_testing_enabled":
+                remote_state[
+                    "lvfs_testing_enabled"
+                ],
+            "enabled_remote_count":
+                remote_state[
+                    "enabled_count"
+                ],
+            "metadata_state":
+                remote_state[
+                    "metadata_state"
+                ],
+            "metadata_age_seconds":
+                remote_state[
+                    "metadata_age_seconds"
+                ],
+            "refresh_interval_seconds":
+                remote_state[
+                    "refresh_interval_seconds"
+                ],
+            "metadata_fresh":
+                remote_state[
+                    "metadata_fresh"
+                ],
+        }
+    )
+
+    inventory = {}
+    for device in devices:
+        identity = device.get('DeviceId')
+        if isinstance(identity, str) and identity:
+            inventory.setdefault(identity, []).append(device)
+    if devices_result['ok']:
+        base['pending_activation_count'] = sum(bool(activation_pending(d)) for d in devices)
+    updates = []
+
+    for device in updates_data.get(
+        "Devices",
+        [],
+    ):
+        if not isinstance(
+            device,
+            dict,
+        ):
+            continue
+
+        item = release_report(
+            device
+        )
+
+        if item is None:
+            # A malformed candidate is not evidence of no available updates.
+            updates_result["ok"] = False
+            updates_result["stderr"] = "Malformed firmware candidate"
+            continue
+        blockers = item["review_blockers"]
+        matches = inventory.get(item['device_id'], [])
+        if len(matches) != 1:
+            blockers.append("Device identity missing or ambiguous in current inventory")
+        else:
+            current = matches[0]
+            if (not isinstance(current.get('Version'), str)
+                    or current['Version'] != item['installed_version']):
+                blockers.append("Installed version changed; refresh firmware inventory")
+            flags = set(first_string_list(current.get('Flags', [])))
+            if not {'supported', 'updatable'} <= flags or first_string_list(current.get('Problems', [])):
+                blockers.append("Current inventory reports device ineligible")
+            if revocation_sensitive(current, {}):
+                item['secure_boot_database'] = True
+                blockers.append("Secure Boot database update requires separate compatibility review")
+        if base['pending_activation_count']:
+            blockers.append("Another firmware activation or reboot is pending; resolve it before review")
+        if not remotes_result["ok"] or not remote_state["lvfs_enabled"]:
+            blockers.append("Stable LVFS remote unavailable or disabled")
+        if remote_state["metadata_fresh"] is not True:
+            blockers.append("Refresh LVFS metadata before review")
+        if not devices_result["ok"] or not updates_result["ok"]:
+            blockers.append("Incomplete firmware inventory")
+        item["reviewable"] = not blockers
+        updates.append(item)
+
+    components = Counter(item['component_id'] for item in updates)
+    identities = Counter(item['device_id'] for item in updates)
+    for item in updates:
+        if components[item['component_id']] != 1 or identities[item['device_id']] != 1:
+            item['reviewable'] = False
+            item['review_blockers'].append("Ambiguous firmware review target")
+    base[
+        "updates"
+    ] = updates
+
+    base[
+        "update_count"
+    ] = len(
+        updates
+    )
+
+    base[
+        "available"
+    ] = (
+        devices_result[
+            "ok"
+        ]
+        and updates_result[
+            "ok"
+        ]
+    )
+
+    if not base["available"]:
+        for item in updates:
+            item["reviewable"] = False
+            item["review_blockers"].append("Incomplete firmware inventory")
+    base["reviewable_count"] = sum(item["reviewable"] for item in updates)
+    errors = []
+
+    for name, result in (
+        (
+            "remotes",
+            remotes_result,
+        ),
+        (
+            "devices",
+            devices_result,
+        ),
+        (
+            "updates",
+            updates_result,
+        ),
+    ):
+        if result[
+            "ok"
+        ]:
+            continue
+
+        stderr = str(
+            result.get(
+                "stderr",
+                "",
+            )
+        ).strip()
+
+        if stderr:
+            errors.append(
+                f"{name}: {stderr}"
+            )
+        else:
+            errors.append(
+                f"{name}: unavailable"
+            )
+
+    base[
+        "query_error"
+    ] = "; ".join(
+        errors
+    )
+
+    return base
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read firmware status or refresh metadata only")
+    parser.add_argument("--refresh-metadata", action="store_true")
+    args = parser.parse_args()
+    refresh_message = ""
+    if args.refresh_metadata:
+        # No remote changes, force, update, install, or reboot commands.
+        result = run([FWUPDMGR, "refresh"], timeout=45.0)
+        if result["returncode"] in (0, 2):
+            refresh_message = "Metadata refresh completed or already current"
+        else:
+            refresh_message = "Metadata refresh failed: " + (result["stderr"].strip() or "fwupd returned an error")[:500]
+    report = build_report()
+    report["refresh_result"] = refresh_message
+    if refresh_message.startswith("Metadata refresh failed"):
+        for item in report["updates"]:
+            item["reviewable"] = False
+            item["review_blockers"].append("Metadata refresh failed")
+        report["reviewable_count"] = 0
+    print(json.dumps(report, sort_keys=True))
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(
+        main()
+    )

@@ -18,6 +18,7 @@ SUCCESS = 1
 INSTALLING = 12
 REMOVING = 13
 MAX_ROWS = 600
+ONLY_TRUSTED = 1 << 1  # PackageKit transaction flag bitfield, not enum ordinal
 
 
 def emit(kind, **data):
@@ -28,12 +29,39 @@ def refuse(message):
     raise RuntimeError(message)
 
 
-def installed(package):
+def installed_snapshot():
+    """Read dpkg's database once; query failure is never 'not installed'."""
     proc = subprocess.run(
-        ['/usr/bin/dpkg-query', '-W', '-f=${Status}', package],
-        capture_output=True, text=True, timeout=8, check=False,
+        ['/usr/bin/dpkg-query', '-W', '-f=${Package}\t${Architecture}\t${db:Status-Status}\t${Version}\n'],
+        capture_output=True, text=True, timeout=12, check=False,
     )
-    return proc.returncode == 0 and proc.stdout.strip() == 'install ok installed'
+    if proc.returncode != 0 or not proc.stdout.strip():
+        refuse('Unable to verify dpkg package database')
+    result = {}
+    for line in proc.stdout.splitlines():
+        fields = line.split('\t')
+        if len(fields) != 4:
+            refuse('Malformed dpkg package state')
+        name, arch, state, version = fields
+        if not name or not arch or not state or (name, arch) in result:
+            refuse('Ambiguous dpkg package state')
+        result[(name, arch)] = (state, version)
+    return result
+
+
+def installed(package):
+    return any(name == package and state == 'installed'
+               for (name, _), (state, _) in installed_snapshot().items())
+
+
+def verify_result(action, plan, snapshot):
+    for row in plan['packages']:
+        name, version, arch, _ = _canonical_apt_identity(row['package_id'])
+        observed = snapshot.get((name, arch))
+        if action == 'install' and observed != ('installed', version):
+            refuse('Installed package state differs from approved plan: ' + name)
+        if action == 'remove' and observed is not None and observed[0] not in ('not-installed', 'config-files'):
+            refuse('Removal not confirmed by dpkg: ' + name)
 
 
 def signature(data):
@@ -50,12 +78,11 @@ def signature(data):
         info = item.get('info_code')
         if not isinstance(pkgid, str) or len(pkgid.split(';')) != 4:
             refuse('Malformed planned package identity')
-        if not isinstance(info, int):
+        if type(info) is not int:
             refuse('Malformed planned operation')
-        if not pkgid.split(';')[3].split(':')[-1].startswith('ubuntu-'):
-            refuse('Non-Ubuntu repository in transaction plan')
+        _canonical_apt_identity(pkgid)
         pairs.append((info, pkgid))
-    if len(pairs) != len(set(pairs)):
+    if len(pairs) != len(set(pairs)) or len({(info, _canonical_apt_identity(pkgid)) for info, pkgid in pairs}) != len(pairs):
         refuse('Repeated package plan entries')
     return sorted(pairs)
 
@@ -80,6 +107,8 @@ def _canonical_apt_identity(package_id):
 
 
 def validate_plan(action, package, original, fresh):
+    if action not in ('install', 'remove'):
+        refuse('Invalid package operation')
     for data in (original, fresh):
         if (not isinstance(data, dict) or data.get('action') != action
                 or data.get('requested_package') != package
@@ -218,7 +247,7 @@ def run_transaction(action, package_id):
     watch_id = GLib.io_add_watch(0, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_stdin)
     timeout_id = GLib.timeout_add_seconds(360, timeout)
     method = 'InstallPackages' if action == 'install' else 'RemovePackages'
-    args = (GLib.Variant('(tas)', (0, [package_id])) if action == 'install'
+    args = (GLib.Variant('(tas)', (ONLY_TRUSTED, [package_id])) if action == 'install'
             else GLib.Variant('(tasbb)', (0, [package_id], False, False)))
     emit('status', text='Requesting system authorization…')
     try:
@@ -243,7 +272,7 @@ def run(action, package, raw):
         refuse('Real transactions require an installed IULinux desktop or isolated live test session')
     if not PACKAGE_RE.fullmatch(package):
         refuse('Invalid package name')
-    if len(raw) > 100000:
+    if len(raw.encode('utf-8')) > 100000:
         refuse('Preview payload too large to verify')
     try:
         previous = json.loads(raw)
@@ -259,8 +288,7 @@ def run(action, package, raw):
     emit('status', text='Verified unchanged package plan; starting transaction…')
     run_transaction(action, identity)
     desired = action == 'install'
-    if installed(package) != desired:
-        refuse('PackageKit finished but dpkg state did not match expected result')
+    verify_result(action, fresh, installed_snapshot())
     emit('done', success=True, text=('Installation complete' if desired else 'Removal complete'))
 
 
@@ -287,7 +315,7 @@ def main():
             try:
                 state = 'installed' if installed(args.package) else 'not installed'
                 explanation += '; dpkg reports ' + state + ' now. Refresh before retrying.'
-            except (OSError, subprocess.SubprocessError):
+            except (OSError, RuntimeError, subprocess.SubprocessError):
                 explanation += '; package state could not be verified'
         emit('done', success=False, text=explanation[:750])
         return 1

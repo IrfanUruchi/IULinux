@@ -113,6 +113,12 @@ Components.SettingsPage {
     }
 
     Components.SettingsSection {
+        titleText: "IULinux Dock"
+        subtitleText: "Optional layout repair and recovery. No automatic panel reset."
+        Components.DockMigrationControls { backend: page.backend }
+    }
+
+    Components.SettingsSection {
         titleText:
             "Appearance"
 

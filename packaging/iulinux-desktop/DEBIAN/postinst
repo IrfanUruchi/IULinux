@@ -3,6 +3,15 @@ set -e
 
 case "${1:-}" in
     configure)
+        # Dependency configuration may have preceded our preinst. Do not
+        # overwrite a pre-existing or ambiguous administrator policy.
+        if [ ! -e /etc/apt/apt.conf.d/99-iulinux-update-policy ]; then
+            echo "[IULinux] No managed update policy established; review automatic updates in Settings." >&2
+        fi
+        # The build chroot exposes the build host sysfs, not target firmware.
+        if [ "${IULINUX_OFFLINE_BUILD:-}" = 1 ]; then
+            exit 0
+        fi
         ROOT="/sys/class/firmware-attributes/asus-armoury/attributes"
         CURRENT="$ROOT/dgpu_disable/current_value"
         MARKER="/etc/iulinux/nvidia-autoload-blocked"

@@ -1,8 +1,20 @@
 #!/usr/bin/python3
 
 import json
+import hashlib
+import math
+import re
+import select
+import sys
+import fcntl
+import stat
 import os
 import subprocess
+import tempfile
+import time
+import importlib.machinery
+import importlib.util
+from contextlib import contextmanager
 from pathlib import Path
 
 
@@ -34,7 +46,7 @@ def normalize_refresh(value):
     except Exception:
         return None
 
-    if refresh <= 0:
+    if not math.isfinite(refresh) or refresh <= 0:
         return None
 
     # KScreen JSON commonly reports refresh in mHz.
@@ -104,7 +116,56 @@ def mode_object(output):
     return {}
 
 
-def parse_kscreen_output(output):
+def safe_id(value):
+    if type(value) not in (str, int):
+        return ""
+    value = str(value)
+    return value if re.fullmatch(r"[A-Za-z0-9_:-]{1,96}", value) else ""
+
+
+def parse_modes(raw):
+    if isinstance(raw, dict):
+        raw = [dict(v, id=v.get("id", k)) for k, v in raw.items()
+               if isinstance(v, dict)]
+    if not isinstance(raw, list):
+        return []
+    result = []
+    for mode in raw:
+        if not isinstance(mode, dict):
+            continue
+        size = mode.get("size", mode)
+        if not isinstance(size, dict):
+            continue
+        mid = safe_id(mode.get("id"))
+        w, h = size.get("width"), size.get("height")
+        hz = normalize_refresh(mode.get("refreshRate"))
+        if (mid and type(w) is int and type(h) is int and w > 0 and h > 0
+                and hz is not None):
+            result.append(dict(id=mid, width=w, height=h, refresh_hz=hz))
+    # Ambiguous mode IDs are not eligible for a write.
+    return sorted([m for m in result if sum(x['id'] == m['id'] for x in result) == 1],
+                  key=lambda m: (m['width'], m['height'], m['refresh_hz'], m['id']))
+
+
+def monitor_identity(connector, root):
+    if not safe_id(connector):
+        return ""
+    matches = [p for p in root.glob('card*-*')
+               if p.name.split('-', 1)[-1] == connector
+               and read_text(p / 'status') == 'connected']
+    if len(matches) != 1:
+        return ""
+    try:
+        data = (matches[0] / 'edid').read_bytes()
+    except OSError:
+        return ""
+    if len(data) < 128 or data[:8] != bytes.fromhex('00ffffffffffff00'):
+        return ""
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_kscreen_output(output, root=None):
+    root = DRM_ROOT if root is None else root
     if not isinstance(
         output,
         dict,
@@ -217,6 +278,20 @@ def parse_kscreen_output(output):
     else:
         mode_count = 0
 
+    parsed_modes = parse_modes(modes)
+    current_id = safe_id(output.get('currentModeId'))
+    active = next((m for m in parsed_modes if m['id'] == current_id), None)
+    identity = monitor_identity(connector, root)
+    output_id = safe_id(output.get('id'))
+    eligible = bool(active and identity and output_id and connected and enabled
+                    and not output.get('clones')
+                    and not output.get('replicationSource')
+                    and not output.get('followPreferredMode'))
+    refresh_modes = [m for m in parsed_modes
+                     if active and (m['width'], m['height']) == (active['width'], active['height'])]
+    if active:
+        width, height, refresh = active['width'], active['height'], active['refresh_hz']
+
     rotation = output.get(
         "transform",
         output.get(
@@ -255,17 +330,21 @@ def parse_kscreen_output(output):
             else "",
         "mode_count":
             mode_count,
-        "modes":
-            [],
+        "modes": parsed_modes,
+        "output_id": output_id,
+        "replication_source": safe_id(output.get("replicationSource")),
+        "clones": output.get("clones") or [],
+        "identity": identity,
+        "current_mode": active,
+        "refresh_modes": refresh_modes,
+        "refresh_editable": eligible and len(refresh_modes) > 1,
         "source":
             "kscreen",
     }
 
 
-def inspect_kscreen():
-    command = Path(
-        KSCREEN_DOCTOR
-    )
+def inspect_kscreen(binary=None, root=None):
+    command = Path(binary or KSCREEN_DOCTOR)
 
     if not command.is_file():
         return []
@@ -307,15 +386,19 @@ def inspect_kscreen():
     outputs = []
 
     for raw in raw_outputs:
-        parsed = parse_kscreen_output(
-            raw
-        )
+        parsed = parse_kscreen_output(raw, root)
 
         if parsed is not None:
             outputs.append(
                 parsed
             )
 
+    # A source of a replicated output is also unsafe to edit independently.
+    replicated_ids = {o['replication_source'] for o in outputs
+                      if o['connected'] and o['replication_source'] not in ('', '0')}
+    for o in outputs:
+        if o['output_id'] in replicated_ids:
+            o['refresh_editable'] = False
     return outputs
 
 
@@ -460,11 +543,7 @@ def merge_outputs(
                     "mode_count"
                 ]
 
-                match[
-                    "modes"
-                ] = item[
-                    "modes"
-                ]
+                # DRM dimensions are not KScreen mode IDs or refresh rates.
 
             continue
 
@@ -497,7 +576,15 @@ def build_report():
         )
     )
 
+    try:
+        profiles = load_power_profiles() if os.geteuid() != 0 else {}
+        profile_error = ""
+    except (OSError, ValueError) as exc:
+        profiles, profile_error = {}, str(exc)
+    for output in outputs:
+        output["power_profile"] = profiles.get(profile_key(output), {})
     return {
+        "power_profile_error": profile_error,
         "schema_version":
             SCHEMA_VERSION,
         "provider":
@@ -515,7 +602,329 @@ def build_report():
     }
 
 
+def select_output(outputs, request):
+    matches = [o for o in outputs if o.get('connector') == request.get('connector')
+               and o.get('identity') == request.get('identity')]
+    if len(matches) != 1 or not matches[0].get('refresh_editable'):
+        raise ValueError('Display identity or refresh-rate capability changed')
+    return matches[0]
+
+
+def validate_trial(outputs, request):
+    if (not isinstance(request, dict) or set(request) != {'connector', 'identity', 'current', 'target'}
+            or not isinstance(request['current'], dict) or not isinstance(request['target'], dict)):
+        raise ValueError('Invalid display request')
+    output = select_output(outputs, request)
+    old, target = request['current'], request['target']
+    if old != output['current_mode'] or target not in output['refresh_modes']:
+        raise ValueError('Display modes changed; refresh and try again')
+    if old == target:
+        raise ValueError('This mode is already active')
+    return output, old, target
+
+
+def trial(request, read_outputs, set_mode, wait_choice, emit):
+    output, old, target = validate_trial(read_outputs(), request)
+    # The mode ID is ephemeral; recheck exact ID, dimensions and refresh before rollback.
+    def observed():
+        current = select_output(read_outputs(), request)
+        if current['output_id'] != output['output_id']:
+            raise ValueError('Display output ID changed')
+        return current
+
+    try:
+        set_mode(output['output_id'], target['id'])
+        if observed()['current_mode'] != target:
+            raise RuntimeError('New mode could not be verified')
+        emit({'state': 'confirm', 'seconds': 15})
+        if wait_choice(15) == 'keep' and observed()['current_mode'] == target:
+            return {'state': 'done', 'message': 'Refresh rate kept.'}
+        message = 'Previous refresh rate restored.'
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        message = f'Change not confirmed: {exc}. Previous mode restored.'
+    try:
+        current = observed()
+        if current['current_mode'] == old:
+            return {'state': 'reverted', 'message': message}
+        if current['current_mode'] != target or old not in current['refresh_modes']:
+            raise RuntimeError('Display changed independently; refusing stale rollback')
+        set_mode(current['output_id'], old['id'])
+        if observed()['current_mode'] != old:
+            raise RuntimeError('Rollback readback mismatch')
+        return {'state': 'reverted', 'message': message}
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        return {'state': 'error', 'message': f'Unable to verify/restore display: {exc}. Use KDE Display Configuration.'}
+
+
+@contextmanager
+def session_lock(name):
+    if os.geteuid() == 0:
+        raise ValueError('Display changes require the desktop user, not root')
+    runtime = Path(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'))
+    info = runtime.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise ValueError('Private session runtime directory unavailable')
+    fd = os.open(runtime / name, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def native_outputs():
+    return inspect_kscreen('/usr/bin/kscreen-doctor', Path('/sys/class/drm'))
+
+
+def native_set_mode(output_id, mode_id):
+    if not safe_id(output_id) or not safe_id(mode_id):
+        raise ValueError('Invalid native mode ID')
+    subprocess.run(['/usr/bin/kscreen-doctor', f'output.{output_id}.mode.{mode_id}'],
+                   capture_output=True, timeout=8, check=True)
+
+
+def native_trial(request):
+    with session_lock('iulinux-display-trial.lock'):
+        def wait_choice(seconds):
+            ready, _, _ = select.select([sys.stdin.fileno()], [], [], seconds)
+            return 'keep' if ready and os.read(sys.stdin.fileno(), 32) == b'keep\n' else 'revert'
+        def emit(data):
+            print(json.dumps(data), flush=True)
+        emit(trial(request, native_outputs, native_set_mode, wait_choice, emit))
+
+
+def profile_path():
+    return Path(os.environ.get('XDG_CONFIG_HOME') or (Path.home() / '.config')) / 'iulinux' / 'display-power-profiles.json'
+
+
+def profile_key(output):
+    connector, identity = output.get('connector'), output.get('identity')
+    if not isinstance(connector, str) or not isinstance(identity, str) or not re.fullmatch(r'[0-9a-f]{64}', identity):
+        return ''
+    return hashlib.sha256((connector + ':' + identity).encode()).hexdigest()
+
+
+def timing(mode):
+    return {key: mode[key] for key in ('width', 'height', 'refresh_hz')}
+
+
+def valid_timing(value):
+    return (isinstance(value, dict) and set(value) == {'width', 'height', 'refresh_hz'}
+            and all(type(value[k]) is int and 0 < value[k] <= 65536 for k in ('width', 'height'))
+            and type(value['refresh_hz']) in (int, float) and math.isfinite(value['refresh_hz'])
+            and 0 < value['refresh_hz'] <= 1000)
+
+
+def load_power_profiles(path=None):
+    path = path or profile_path()
+    try:
+        with path.open('r', encoding='utf-8') as stream:
+            raw = stream.read(65537)
+    except FileNotFoundError:
+        return {}
+    if len(raw) > 65536:
+        raise ValueError('Display power profiles exceed size limit')
+    data = json.loads(raw)
+    if not isinstance(data, dict) or set(data) != {'version', 'profiles'} or type(data['version']) is not int or data['version'] != 1 or not isinstance(data['profiles'], dict):
+        raise ValueError('Invalid display power profile file')
+    for key, profile in data['profiles'].items():
+        if (not re.fullmatch(r'[0-9a-f]{64}', key) or not isinstance(profile, dict)
+                or set(profile) != {'enabled', 'ac', 'battery'} or type(profile['enabled']) is not bool
+                or any(profile[k] is not None and not valid_timing(profile[k]) for k in ('ac', 'battery'))
+                or (profile['enabled'] and (not profile['ac'] or not profile['battery'] or profile['ac'] == profile['battery']))):
+            raise ValueError('Invalid saved display power profile')
+    return data['profiles']
+
+
+def write_power_profiles(profiles, path=None):
+    path = path or profile_path()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.display-power-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump({'version': 1, 'profiles': profiles}, stream, sort_keys=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def matching_mode(output, saved):
+    matches = [m for m in output.get('refresh_modes', []) if timing(m) == saved]
+    return matches[0] if len(matches) == 1 else None
+
+
+def edit_profile(profiles, output, action, expected):
+    key = profile_key(output)
+    if not key or not output.get('refresh_editable'):
+        raise ValueError('Display cannot be safely configured')
+    profile = dict(profiles.get(key, {'enabled': False, 'ac': None, 'battery': None}))
+    if action in ('ac', 'battery'):
+        current = output['current_mode']
+        if current != expected or matching_mode(output, timing(current)) != current:
+            raise ValueError('Current timing changed or is ambiguous')
+        profile[action] = timing(current)
+        profile['enabled'] = False
+    elif action == 'enable':
+        if (not matching_mode(output, profile['ac']) or not matching_mode(output, profile['battery'])
+                or profile['ac'] == profile['battery'] or timing(output['current_mode']) not in (profile['ac'], profile['battery'])):
+            raise ValueError('Save two distinct, currently supported timings at this resolution first')
+        profile['enabled'] = True
+    elif action == 'disable':
+        profile['enabled'] = False
+    else:
+        raise ValueError('Unknown profile action')
+    profiles[key] = profile
+    return profile
+
+
+def change_profile(request):
+    if not isinstance(request, dict) or set(request) != {'connector', 'identity', 'action', 'current'}:
+        raise ValueError('Invalid power profile request')
+    with session_lock('iulinux-display-trial.lock'):
+        output = select_output(native_outputs(), request)
+        profiles = load_power_profiles()
+        result = edit_profile(profiles, output, request['action'], request['current'])
+        write_power_profiles(profiles)
+        return result
+
+
+def auto_request(output, profile, source):
+    if source not in ('ac', 'battery') or not output.get('refresh_editable') or not profile.get('enabled'):
+        return None
+    other = 'battery' if source == 'ac' else 'ac'
+    old = matching_mode(output, profile.get(other))
+    target = matching_mode(output, profile.get(source))
+    # Never overwrite an independent manual choice or act on another resolution.
+    if not old or not target or old == target or output.get('current_mode') != old:
+        return None
+    return dict(connector=output['connector'], identity=output['identity'], current=old, target=target)
+
+
+class StablePowerTransition:
+    def __init__(self):
+        self.candidate = self.stable = None
+        self.count = 0
+
+    def sample(self, source):
+        if source not in ('ac', 'battery'):
+            self.candidate = self.stable = None
+            self.count = 0
+            return None
+        if source != self.candidate:
+            self.candidate, self.count = source, 1
+            return None
+        self.count += 1
+        if self.count < 2 or source == self.stable:
+            return None
+        previous, self.stable = self.stable, source
+        return source if previous is not None else None
+
+
+def active_session():
+    session = os.environ.get('XDG_SESSION_ID', '')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}', session):
+        return False
+    try:
+        result = subprocess.run(['/usr/bin/loginctl', 'show-session', session, '-p', 'Active', '-p', 'Remote', '-p', 'Type', '-p', 'User', '-p', 'LockedHint'],
+                                capture_output=True, text=True, timeout=3, check=True)
+        fields = dict(line.split('=', 1) for line in result.stdout.splitlines() if '=' in line)
+        return (fields.get('Active') == 'yes' and fields.get('Remote') == 'no'
+                and fields.get('Type') in ('wayland', 'x11') and fields.get('User') == str(os.geteuid())
+                and fields.get('LockedHint') == 'no')
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def power_reader():
+    # Reuse the same physical power-source semantics as the system power daemon.
+    path = Path(__file__).with_name('iulinux-power-automation')
+    loader = importlib.machinery.SourceFileLoader('_iulinux_display_power_source', str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    loader.exec_module(module)
+    return lambda: module.read_power_state().source
+
+
+def automatic_transition(source, read_power):
+    with session_lock('iulinux-display-trial.lock'):
+        if not active_session() or read_power() != source:
+            return
+        profiles = load_power_profiles()
+        if not any(p['enabled'] for p in profiles.values()):
+            return
+        for output in native_outputs():
+            key = profile_key(output)
+            profile = profiles.get(key, {})
+            request = auto_request(output, profile, source)
+            if request is None:
+                continue
+            def still_approved(_=0):
+                try:
+                    return ('keep' if active_session() and read_power() == source
+                            and load_power_profiles().get(key) == profile else 'revert')
+                except (OSError, ValueError):
+                    return 'revert'
+            if still_approved() != 'keep':
+                return
+            result = trial(request, native_outputs, native_set_mode, still_approved, lambda _: None)
+            print('Display power profile: ' + result['state'] + ': ' + result['message'], file=sys.stderr, flush=True)
+            if result['state'] != 'done':
+                return
+
+
+def watch_power():
+    with session_lock('iulinux-display-power-watcher.lock'):
+        read_power = power_reader()
+        transition = StablePowerTransition()
+        previous_profiles = None
+        last_error = None
+        while True:
+            # A disabled watcher does not need the active transition cadence.
+            delay = 5
+            try:
+                profiles = load_power_profiles()
+                if profiles != previous_profiles:
+                    transition = StablePowerTransition()
+                    previous_profiles = profiles
+                if not any(p['enabled'] for p in profiles.values()):
+                    # The baseline was already reset when policy changed.
+                    delay = 15
+                else:
+                    source = transition.sample(read_power())
+                    if source:
+                        automatic_transition(source, read_power)
+                last_error = None
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                # Do not retry the same transition after a failed or busy write.
+                if str(exc) != last_error:
+                    print('Display power profile suspended: ' + str(exc), file=sys.stderr, flush=True)
+                    last_error = str(exc)
+                # Unknown policy/source must not retain an old transition baseline.
+                transition = StablePowerTransition()
+                previous_profiles = None
+            time.sleep(delay)
+
+
 def main():
+    if len(sys.argv) != 1:
+        try:
+            if sys.argv[1:] == ['watch-power']:
+                watch_power()
+                return 0
+            if len(sys.argv) == 3 and sys.argv[1] == 'power-profile' and len(sys.argv[2]) <= 4096:
+                print(json.dumps(change_profile(json.loads(sys.argv[2]))))
+                return 0
+            if len(sys.argv) != 3 or sys.argv[1] != 'trial' or len(sys.argv[2]) > 4096:
+                raise ValueError('Invalid display command')
+            native_trial(json.loads(sys.argv[2]))
+            return 0
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(json.dumps({'state': 'error', 'message': str(exc)}), flush=True)
+            return 1
     print(
         json.dumps(
             build_report(),

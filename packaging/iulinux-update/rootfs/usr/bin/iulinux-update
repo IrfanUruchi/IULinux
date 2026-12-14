@@ -10,6 +10,7 @@ Usage:
   iulinux-update version
   iulinux-update check
   iulinux-update upgrade
+  iulinux-update plan-full
 USAGE
 }
 
@@ -37,6 +38,24 @@ show_version()
     echo "Base:    Ubuntu ${IULINUX_BASE_VERSION} (${IULINUX_BASE_CODENAME})"
 }
 
+preview_upgrade()
+{
+    local plan
+    # Allow new dependencies, but never remove installed packages.
+    # Preview is advisory; the actual invocation independently forbids removals.
+    if ! plan="$(LC_ALL=C apt-get -s --with-new-pkgs --no-remove upgrade)"; then
+        printf '%s\n' "$plan"
+        echo "[FAIL] Unable to resolve upgrade; no transaction started." >&2
+        return 1
+    fi
+    printf '%s\n' "$plan"
+    if grep -Eq '^(Remv|Purg)[[:space:]]' <<<"$plan"; then
+        echo "[FAIL] Upgrade proposes package removal; no transaction started." >&2
+        echo "Review the APT plan; no removal is authorized." >&2
+        return 1
+    fi
+}
+
 check_updates()
 {
     require_root check
@@ -45,11 +64,11 @@ check_updates()
     echo " IULinux Update Check"
     echo "============================================"
 
-    apt-get update
+    apt-get -o APT::Update::Error-Mode=any update
 
     echo
     echo "Upgrade simulation:"
-    apt-get -s full-upgrade
+    preview_upgrade
 }
 
 perform_upgrade()
@@ -60,14 +79,17 @@ perform_upgrade()
     echo " IULinux System Upgrade"
     echo "============================================"
 
-    apt-get update
-    apt-get full-upgrade
+    apt-get -o APT::Update::Error-Mode=any update
+    preview_upgrade
+    # Never permit removal even if the plan changes after preview.
+    apt-get --with-new-pkgs --no-remove upgrade
 
     echo
     echo "============================================"
-    echo " IULinux Update Complete"
+    echo " IULinux Non-removal Update Complete"
     echo "============================================"
 
+    echo "Packages may remain held back; run iulinux-update plan-full for review."
     if [[ -f /var/run/reboot-required ]]; then
         echo "A reboot is required."
     else
@@ -84,6 +106,10 @@ case "${1:-}" in
         ;;
     upgrade)
         perform_upgrade
+        ;;
+    plan-full)
+        require_root plan-full
+        apt-get -s full-upgrade
         ;;
     -h|--help|help)
         usage

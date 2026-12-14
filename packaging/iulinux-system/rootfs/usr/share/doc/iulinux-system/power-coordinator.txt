@@ -1,0 +1,22 @@
+Generic ACPI coordinator (experimental, not enabled by package installation)
+
+The root-owned enrollment marker /etc/iulinux/power-coordinator.enabled is
+local administrator state, not a shipped conffile. JSON schema:
+  {"schema":1,"backend":"generic-acpi","identity":"<DMI SHA256>",
+   "choices":["<exact kernel-supported choices>"]}
+The identity is calculated by machine_identity() over system vendor, product,
+board, BIOS version and local machine ID. No sample values are valid enrollment. Firmware changes
+invalidate enrollment. ASUS and missing DMI are rejected. The administrator
+must independently qualify the hardware and quiesce/mask all five competing
+units before enrollment. No automatic migration/masking is provided.
+
+No D-Bus activation file or preset is shipped. The service is explicitly
+started/enabled only after a separate physical qualification procedure.
+Do not activate on a development host. A root administrator can request a
+validated kernel profile through the package's polkit-authenticated executable:
+  pkexec /usr/lib/iulinux/iulinux-coordinator-request <profile>
+The service returns Applied only after kernel readback. No duplicate write on
+uncertain reply. This direct backend has one kernel observation, not independent
+native OEM readback. Firmware, kernel drivers and other root processes remain
+outside the exclusivity guarantee. No AC/battery automation or GUI cutover is
+provided by this stage. Native ASUS/PPD/TuneD adapters stay default-deny.

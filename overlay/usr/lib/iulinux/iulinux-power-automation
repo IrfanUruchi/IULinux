@@ -1,0 +1,586 @@
+#!/usr/bin/python3
+"""IULinux AC/battery power-profile automation (standard profiles only).
+
+Intentionally does not change CPU package limits or GPU configuration.
+"""
+
+import argparse
+import json
+import logging
+import os
+import stat
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+CONFIG_PATH = Path('/etc/iulinux/power-automation.json')
+POWER_SUPPLY_ROOT = Path('/sys/class/power_supply')
+PROFILES = frozenset({'power-saver', 'balanced', 'performance'})
+SUPPLY_TYPES = frozenset({'mains', 'usb', 'usb_c', 'usb_pd', 'usb_pd_drp', 'wireless'})
+LOG = logging.getLogger('iulinux-power-automation')
+
+
+# Presence (even malformed or symlinked) closes the legacy write path.
+# Activation is an administrator-controlled, quiesced migration, not a UI toggle.
+COORDINATOR_MARKER = Path('/etc/iulinux/power-coordinator.enabled')
+COORDINATOR_REASON = 'Coordinator mode selected: legacy profile writes disabled; use the coordinator.'
+
+
+def coordinator_selected():
+    try:
+        COORDINATOR_MARKER.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True  # inability to inspect the migration state is not permission to write
+    return True
+
+
+def require_legacy_write():
+    if coordinator_selected():
+        raise RuntimeError(COORDINATOR_REASON)
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def _validated_profile(value, field):
+    if type(value) is not str or value not in PROFILES:
+        raise ConfigError(f'{field} must be power-saver, balanced, or performance')
+    return value
+
+
+def validate_config_data(data):
+    """Validate and return configuration; shared with the privileged writer."""
+    if type(data) is not dict or set(data) - {'version', 'enabled', 'ac_profile', 'battery_profile', 'low_battery', 'poll_interval_seconds'}:
+        raise ConfigError('Invalid configuration object or unknown top-level fields')
+    if type(data.get('version')) is not int or data['version'] != 1:
+        raise ConfigError('Unsupported policy version')
+    if type(data.get('enabled')) is not bool:
+        raise ConfigError('enabled must be a boolean')
+    _validated_profile(data.get('ac_profile'), 'ac_profile')
+    _validated_profile(data.get('battery_profile'), 'battery_profile')
+    low = data.get('low_battery')
+    if type(low) is not dict or set(low) != {'enabled', 'threshold_percent', 'hysteresis_percent', 'profile'}:
+        raise ConfigError('low_battery requires enabled, threshold_percent, hysteresis_percent, profile')
+    if type(low['enabled']) is not bool:
+        raise ConfigError('low_battery.enabled must be a boolean')
+    for key, minimum, maximum in (('threshold_percent', 5, 40), ('hysteresis_percent', 2, 15)):
+        value = low[key]
+        if type(value) is not int or not minimum <= value <= maximum:
+            raise ConfigError(f'low_battery.{key} must be an integer from {minimum} to {maximum}')
+    _validated_profile(low['profile'], 'low_battery.profile')
+    interval = data.get('poll_interval_seconds')
+    if type(interval) is not int or not 3 <= interval <= 60:
+        raise ConfigError('poll_interval_seconds must be an integer from 3 to 60')
+    return data
+
+
+def load_config(path=CONFIG_PATH):
+    try:
+        data = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ConfigError(f'Cannot read valid policy configuration: {exc}') from exc
+    return validate_config_data(data)
+
+
+def _read(path):
+    try:
+        return path.read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return ''
+
+
+def _integer(value):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+@dataclass(frozen=True)
+class PowerSnapshot:
+    source: str  # ac, battery, unknown, desktop
+    percentage: int | None
+    reason: str
+
+
+def read_power_state(root=POWER_SUPPLY_ROOT):
+    try:
+        devices = sorted(root.iterdir())
+    except OSError:
+        return PowerSnapshot('unknown', None, 'Cannot inspect power supplies')
+    batteries = []
+    supplies = []
+    for device in devices:
+        kind = _read(device / 'type').lower()
+        if kind == 'battery':
+            present = _integer(_read(device / 'present'))
+            if present != 0:
+                batteries.append(device)
+        elif kind in SUPPLY_TYPES:
+            online = _integer(_read(device / 'online'))
+            if online in (0, 1):
+                supplies.append(online)
+
+    if not batteries:
+        return PowerSnapshot('desktop', None, 'No installed battery: automation suppressed')
+
+    statuses = [_read(b / 'status').lower() for b in batteries]
+    capacities = [_integer(_read(b / 'capacity')) for b in batteries]
+    capacities = [v for v in capacities if v is not None and 0 <= v <= 100]
+    percentage = round(sum(capacities) / len(capacities)) if capacities else None
+
+    # A charger can be present but insufficient; prefer the discharging state.
+    if 'discharging' in statuses:
+        return PowerSnapshot('battery', percentage, 'Battery is discharging')
+    if 1 in supplies:
+        return PowerSnapshot('ac', percentage, 'External power is online')
+    if supplies and all(x == 0 for x in supplies):
+        return PowerSnapshot('battery', percentage, 'External power disconnected')
+    if 'charging' in statuses:
+        return PowerSnapshot('ac', percentage, 'Battery is charging')
+    if statuses and all(s == 'full' for s in statuses) and supplies:
+        return PowerSnapshot('ac', percentage, 'Battery full; external power detected')
+    return PowerSnapshot('unknown', percentage, 'Power source could not be established safely')
+
+
+class ProfileCtl:
+    def __init__(self, binary='/usr/bin/powerprofilesctl'):
+        self.binary = binary
+
+    def _run(self, *args):
+        if args[:1] == ('set',) or args[:2] == ('profile', 'set'):
+            require_legacy_write()
+        try:
+            result = subprocess.run([self.binary, *args], capture_output=True,
+                                    text=True, timeout=2, check=False,
+                                    env={**os.environ, "LC_ALL": "C"})
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise RuntimeError(str(exc)) from exc
+        if result.returncode:
+            raise RuntimeError((result.stderr or result.stdout).strip() or f'exit {result.returncode}')
+        return result.stdout.strip()
+
+    def available(self):
+        output = self._run('list')
+        return set(re.findall(r'^\s*\*?\s*(power-saver|balanced|performance):', output, re.MULTILINE))
+
+    def current(self):
+        return self._run('get')
+
+    def apply(self, profile):
+        require_legacy_write()
+        if profile not in self.available():
+            raise RuntimeError(f'Profile {profile} is not supported on this machine')
+        if self.current() != profile:
+            self._run('set', profile)
+        observed = self.current()
+        if observed != profile:
+            raise RuntimeError(f'Profile not applied: expected {profile}, observed {observed}')
+        return observed
+
+
+# A provider describes ownership as well as functionality. A vendor name is
+# never sufficient to authorize a profile write.
+def unit_state(unit):
+    result = subprocess.run(['/usr/bin/systemctl', 'show', unit,
+                             '-p', 'LoadState', '-p', 'ActiveState'],
+                            capture_output=True, text=True, timeout=2,
+                            check=False)
+    values = dict(line.split('=', 1) for line in result.stdout.splitlines()
+                  if '=' in line)
+    if 'LoadState' not in values or 'ActiveState' not in values:
+        raise RuntimeError(f'Cannot establish ownership of {unit}')
+    return values['LoadState'], values['ActiveState']
+
+
+# Query the same four providers together when systemd exposes an unambiguous
+# result. Do not cache ownership: the write path always takes a fresh snapshot.
+PROVIDER_UNITS = ('asusd.service', 'power-profiles-daemon.service',
+                  'tuned.service', 'tuned-ppd.service')
+
+
+def provider_unit_states():
+    try:
+        result = subprocess.run(['/usr/bin/systemctl', 'show', '--no-pager',
+                                 '--all', '-p', 'Id', '-p', 'LoadState',
+                                 '-p', 'ActiveState', '--', *PROVIDER_UNITS],
+                                capture_output=True, text=True, timeout=2,
+                                check=False)
+        if result.returncode:
+            raise RuntimeError('Batch provider query failed')
+        states = {}
+        for block in re.split(r'\n[ \t]*\n', result.stdout.strip()):
+            fields = {}
+            for line in block.splitlines():
+                key, sep, value = line.partition('=')
+                if not sep or key in fields:
+                    raise RuntimeError('Ambiguous provider query output')
+                fields[key] = value
+            if set(fields) != {'Id', 'LoadState', 'ActiveState'}:
+                raise RuntimeError('Incomplete provider query output')
+            unit = fields['Id']
+            if unit not in PROVIDER_UNITS or unit in states:
+                raise RuntimeError('Unexpected or aliased provider unit')
+            if not fields['LoadState'] or not fields['ActiveState']:
+                raise RuntimeError('Empty provider state')
+            states[unit] = (fields['LoadState'], fields['ActiveState'])
+        if set(states) != set(PROVIDER_UNITS):
+            raise RuntimeError('Missing provider unit')
+        return states
+    except (OSError, RuntimeError, subprocess.SubprocessError):
+        # Some systemd versions or aliases cannot be resolved in one call.
+        # Discard the whole batch rather than mixing old and new observations.
+        return {unit: unit_state(unit) for unit in PROVIDER_UNITS}
+
+
+def trusted_asusctl():
+    """Resolve a known executable, never running user-owned code as root.
+
+    The unprivileged Settings UI may use an installed Linuxbrew asusctl.
+    The privileged daemon intentionally cannot.
+    """
+    candidates = ['/usr/bin/asusctl', '/usr/local/bin/asusctl',
+                  '/opt/ublue-asusctl/bin/asusctl']
+    if os.geteuid() != 0:
+        candidates.append('/home/linuxbrew/.linuxbrew/bin/asusctl')
+    for candidate in candidates:
+        path = Path(candidate)
+        try:
+            if not path.is_file() or not os.access(path, os.X_OK):
+                continue
+            if os.geteuid() != 0:
+                return str(path)
+            for item in (path, *path.parents):
+                info = item.lstat()
+                if info.st_uid != 0 or stat.S_ISLNK(info.st_mode) or info.st_mode & 0o022:
+                    raise ValueError('Untrusted privileged executable path')
+            return str(path)
+        except (OSError, ValueError, RuntimeError):
+            continue
+    raise RuntimeError('No suitable asusctl executable found for this process')
+
+
+class AsusReadProvider(ProfileCtl):
+    def __init__(self):
+        super().__init__(trusted_asusctl())
+
+    def report(self):
+        profiles = [line.strip() for line in self._run('profile', 'list').splitlines()
+                    if re.fullmatch(r'[A-Za-z][A-Za-z0-9_-]{0,31}', line.strip())]
+        raw = self._run('profile', 'get')
+        fields = {}
+        for line in raw.splitlines():
+            match = re.fullmatch(r'\s*(Active profile|AC profile|Battery profile):?\s+([A-Za-z][A-Za-z0-9_-]{0,31})\s*', line)
+            if match:
+                fields[match[1]] = match[2]
+        if not profiles or any(fields.get(key) not in profiles for key in
+                               ('Active profile', 'AC profile', 'Battery profile')):
+            raise RuntimeError('Unrecognized ASUS profile response')
+        return dict(profiles=profiles, current_profile=fields['Active profile'],
+                    native_ac_profile=fields['AC profile'],
+                    native_battery_profile=fields['Battery profile'])
+
+    def set_presets(self, ac_profile, battery_profile):
+        """Write through asusd in an unprivileged user session, never pkexec.
+
+        Each source-specific write is checked by reading the native state.
+        If either operation fails, attempt to restore *both* original presets.
+        """
+        require_legacy_write()
+        if os.geteuid() == 0:
+            raise RuntimeError('ASUS preset editing must run as the desktop user')
+        ownership = provider_report(query=False)
+        if ownership['provider'] != 'asus' or ownership['owner'] != 'asusd':
+            raise RuntimeError(ownership['reason'] or 'ASUS is not the sole profile owner')
+        # The generic controller must be fully disabled, not merely blocked.
+        config = load_config()
+        if config['enabled']:
+            raise RuntimeError('Disable the saved generic power automation policy first')
+        _, daemon_state = unit_state('iulinux-power-automation.service')
+        if daemon_state not in ('inactive', 'failed'):
+            raise RuntimeError('Stop IULinux generic power automation before editing ASUS presets')
+        original = self.report()
+        if ac_profile not in original['profiles'] or battery_profile not in original['profiles']:
+            raise RuntimeError('Requested ASUS profile was not reported by this device')
+        operations = [('-a', 'native_ac_profile', ac_profile),
+                      ('-b', 'native_battery_profile', battery_profile)]
+        attempted = []
+        try:
+            for flag, field, desired in operations:
+                if original[field] == desired:
+                    continue
+                # Record before calling: the CLI may change the preset but
+                # fail while reporting its result.
+                attempted.append((flag, original[field]))
+                self._run('profile', 'set', flag, desired)
+                observed = self.report()
+                if observed[field] != desired:
+                    raise RuntimeError(f'ASUS {field} did not match the requested profile')
+            final = self.report()
+            if final['native_ac_profile'] != ac_profile or final['native_battery_profile'] != battery_profile:
+                raise RuntimeError('ASUS profiles changed during the transaction')
+            return final
+        except RuntimeError as exc:
+            rollback_errors = []
+            for flag, previous in reversed(attempted):
+                try:
+                    self._run('profile', 'set', flag, previous)
+                except RuntimeError as undo_exc:
+                    rollback_errors.append(f'{flag}: {undo_exc}')
+            if not rollback_errors:
+                try:
+                    restored = self.report()
+                    for flag, previous in attempted:
+                        field = 'native_ac_profile' if flag == '-a' else 'native_battery_profile'
+                        if restored[field] != previous:
+                            rollback_errors.append(f'{field} remains {restored[field]}')
+                except RuntimeError as verify_exc:
+                    rollback_errors.append(f'cannot verify rollback: {verify_exc}')
+            if rollback_errors:
+                raise RuntimeError(f'{exc}; rollback incomplete: {"; ".join(rollback_errors)}') from exc
+            raise RuntimeError(f'{exc}; previous native presets restored') from exc
+
+
+# Ownership is based on observed service capability, not the computer's OEM.
+# An inactive but unmasked alternative can be activated after discovery. Apply
+# the same exclusion rule to every known competing provider, including TuneD.
+PROVIDER_GROUPS = (
+    ('generic', 'power-profiles-daemon', ('power-profiles-daemon.service',)),
+    ('generic', 'tuned-ppd', ('tuned.service', 'tuned-ppd.service')),
+    ('asus', 'asusd', ('asusd.service',)),
+)
+
+
+def select_provider(states):
+    if set(states) != set(PROVIDER_UNITS):
+        raise RuntimeError('Incomplete power-provider ownership snapshot')
+    running = {'active', 'activating', 'reloading', 'deactivating', 'refreshing'}
+    quiescent = {('masked', 'inactive'), ('masked', 'failed'),
+                 ('not-found', 'inactive'), ('not-found', 'failed')}
+    active_groups = [group for group in PROVIDER_GROUPS
+                     if any(states[u][1] in running for u in group[2])]
+    if len(active_groups) > 1:
+        return 'conflict', 'unknown', 'Power providers overlap; resolve ownership manually'
+    if not active_groups:
+        return 'unsupported', 'unknown', 'No active supported power profile provider'
+    provider, owner, units = active_groups[0]
+    if not all(states[u] == ('loaded', 'active') for u in units):
+        return 'unsupported', 'unknown', 'Power provider is transitioning or incomplete: ' + owner
+    unresolved = [u for u in PROVIDER_UNITS if u not in units and states[u] not in quiescent]
+    if unresolved:
+        return 'conflict', 'unknown', 'Competing power-provider ownership unresolved: ' + ', '.join(unresolved)
+    return provider, owner, ''
+
+
+def provider_report(*, query=True):
+    report = dict(provider='unsupported', owner='unknown', profiles=[],
+                  current_profile=None, native_ac_profile=None,
+                  native_battery_profile=None, generic_writes=False,
+                  reason='', native_switching_verified=False,
+                  native_cli_available=False)
+    if coordinator_selected():
+        report.update(provider='coordinator', owner='IULinux coordinator', reason=COORDINATOR_REASON)
+        return report
+    try:
+        provider, owner, reason = select_provider(provider_unit_states())
+        report.update(provider=provider, owner=owner, reason=reason)
+        if provider == 'asus':
+            report['reason'] = 'ASUS owns profiles; native switching enablement is not yet verified'
+            if query:
+                report.update(AsusReadProvider().report())
+                # CLI present and readable; actual write authorization
+                # remains subject to asusd and runtime verification.
+                report['native_cli_available'] = os.geteuid() != 0
+            return report
+        if provider != 'generic':
+            return report
+        if query:
+            ctl = ProfileCtl()
+            profiles = sorted(ctl.available())
+            current = ctl.current()
+            if not profiles or current not in profiles:
+                raise RuntimeError('Generic provider returned an invalid profile state')
+            report.update(profiles=profiles, current_profile=current)
+        report['generic_writes'] = True
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        report['reason'] = str(exc)
+        report['generic_writes'] = False
+    return report
+
+
+class GenericOwnedController(ProfileCtl):
+    def apply(self, profile):
+        require_legacy_write()
+        state = provider_report(query=False)
+        if not state['generic_writes']:
+            raise RuntimeError(state['reason'] or 'Generic power ownership unavailable')
+        return super().apply(profile)
+
+
+class Engine:
+    def __init__(self, config_path=CONFIG_PATH, supply_root=POWER_SUPPLY_ROOT, controller=None):
+        self.config_path = Path(config_path)
+        self.supply_root = Path(supply_root)
+        self.controller = controller if controller is not None else GenericOwnedController()
+        self.check_ownership = controller is None
+        self.last_block = None
+        self.config = None
+        self.last_key = None
+        self.low_active = False
+
+    def refresh_config(self):
+        try:
+            incoming = load_config(self.config_path)
+        except ConfigError as exc:
+            if self.config is not None:
+                LOG.error('Invalid policy; automatic switching suspended: %s', exc)
+            self.config = None  # fail closed, not last-known-permissive
+            self.last_key = None
+            return False
+        if incoming != self.config:
+            self.config = incoming
+            self.last_key = None
+            self.low_active = False
+            LOG.info('Power automation configuration loaded (enabled=%s)', incoming['enabled'])
+        return True
+
+    def decide(self, snapshot):
+        if self.config is None or not self.config['enabled']:
+            return None
+        if snapshot.source not in {'ac', 'battery'}:
+            return None
+        if snapshot.source == 'ac':
+            self.low_active = False
+            return 'ac', self.config['ac_profile']
+        low = self.config['low_battery']
+        if not low['enabled'] or snapshot.percentage is None:
+            self.low_active = False
+        elif self.low_active:
+            if snapshot.percentage >= low['threshold_percent'] + low['hysteresis_percent']:
+                self.low_active = False
+        elif snapshot.percentage <= low['threshold_percent']:
+            self.low_active = True
+        if self.low_active:
+            return 'battery-low', low['profile']
+        return 'battery', self.config['battery_profile']
+
+    def step(self, *, skip_disabled_probe=False):
+        if not self.refresh_config():
+            return 'invalid-config'
+        if skip_disabled_probe and not self.config['enabled']:
+            # The daemon needs no hardware snapshot while policy is disabled.
+            # Keep reading the configuration at the configured interval.
+            self.last_key = None
+            self.low_active = False
+            return 'disabled'
+        snapshot = read_power_state(self.supply_root)
+        decision = self.decide(snapshot)
+        if decision is None:
+            # Do not retain a previously applied source across unknown state.
+            self.last_key = None
+            return snapshot.source
+        if self.check_ownership:
+            ownership = provider_report(query=False)
+            if not ownership['generic_writes']:
+                block = (ownership['provider'], ownership['reason'])
+                if self.last_block != block:
+                    LOG.warning('Generic automation suspended: %s', ownership['reason'])
+                self.last_block = block
+                self.last_key = None
+                return 'provider-blocked'
+            self.last_block = None
+        key, profile = decision
+        transition = (key, profile)
+        if self.last_key == transition:
+            return 'unchanged'  # respect manual overrides until next event
+        try:
+            observed = self.controller.apply(profile)
+        except RuntimeError as exc:
+            LOG.error('Cannot apply profile %s for %s: %s', profile, key, exc)
+            self.last_key = None  # retry on the next scheduled poll
+            return 'apply-failed'
+        self.last_key = transition
+        LOG.info('Power source=%s, battery=%s%%, profile=%s (%s)',
+                 snapshot.source, snapshot.percentage, observed, snapshot.reason)
+        return 'applied'
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', choices=['validate', 'status', 'provider',
+                                            'manual', 'asus-set', 'once', 'daemon'])
+    parser.add_argument('profiles', nargs='*')
+    args = parser.parse_args(argv)
+    if args.command == 'manual':
+        if len(args.profiles) != 1 or args.profiles[0] not in PROFILES:
+            parser.error('manual requires one generic profile')
+    elif args.command == 'asus-set':
+        if len(args.profiles) != 2:
+            parser.error('asus-set requires AC_PROFILE BATTERY_PROFILE')
+    elif args.profiles:
+        parser.error('unexpected profile arguments')
+    logging.basicConfig(level=logging.INFO, format='%(levelname)s: %(message)s')
+    if args.command == 'provider':
+        print(json.dumps(provider_report()))
+        return 0
+    if args.command == 'manual':
+        try:
+            print(GenericOwnedController().apply(args.profiles[0]))
+        except RuntimeError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        return 0
+    if args.command == 'asus-set':
+        try:
+            result = AsusReadProvider().set_presets(*args.profiles)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    if args.command == 'validate':
+        try:
+            config = load_config()
+        except ConfigError as exc:
+            print(f'INVALID: {exc}', file=sys.stderr)
+            return 2
+        print(f'VALID: enabled={config["enabled"]}')
+        return 0
+    if args.command == 'status':
+        try:
+            config = load_config()
+        except ConfigError as exc:
+            print(f'INVALID: {exc}', file=sys.stderr)
+            return 2
+        snapshot = read_power_state()
+        engine = Engine()
+        engine.config = config
+        decision = engine.decide(snapshot)
+        provider = provider_report()
+        print(json.dumps({'enabled': config['enabled'], 'source': snapshot.source,
+                          'battery_percent': snapshot.percentage,
+                          'desired': decision[1] if decision and provider['generic_writes'] else None,
+                          **provider, 'provider_reason': provider['reason'],
+                          'reason': snapshot.reason}, indent=2))
+        return 0
+    engine = Engine()
+    if args.command == 'once':
+        result = engine.step()
+        print(result)
+        return 2 if result in ('invalid-config', 'apply-failed', 'provider-blocked') else 0
+    while True:
+        try:
+            engine.step(skip_disabled_probe=True)
+        except Exception:
+            LOG.exception('Power policy iteration failed; retrying')
+        time.sleep(engine.config['poll_interval_seconds'] if engine.config else 5)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

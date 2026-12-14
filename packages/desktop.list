@@ -74,6 +74,7 @@ xdg-terminal-exec
 # CIFS/SMB mounting, KDE screenshots/recording, and pactl for
 # PipeWire's PulseAudio compatibility layer.
 cifs-utils
+ark
 kde-spectacle
 pulseaudio-utils
 

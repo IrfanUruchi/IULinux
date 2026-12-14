@@ -43,6 +43,15 @@ required_packages=(
     xwayland
     python3-dbus
     python3-gi
+    fwupd
+    plasma-discover
+    plasma-discover-backend-fwupd
+    unattended-upgrades
+    kscreen
+    packagekit
+    plasma-integration
+    kde-style-breeze
+    xdg-desktop-portal-kde
 )
 
 for package in "${required_packages[@]}"; do
@@ -474,87 +483,17 @@ grep -Fq '"Lower energy use"' "${settings_performance_qml}" ||
 [[ -f "${ROOTFS_DIR}/usr/share/applications/com.iulinux.Settings.desktop" ]] ||
     fail "IULinux Settings desktop entry missing"
 
-[[ -f "${ROOTFS_DIR}/usr/share/plasma/plasmoids/com.iulinux.performance/metadata.json" ]] ||
-    fail "IULinux performance plasmoid metadata missing"
-
-[[ -f "${ROOTFS_DIR}/usr/share/plasma/plasmoids/com.iulinux.performance/contents/ui/main.qml" ]] ||
-    fail "IULinux performance plasmoid UI missing"
-
-colorizer_root="${ROOTFS_DIR}/usr/share/plasma/plasmoids/luisbocanegra.panel.colorizer"
-colorizer_doc="${ROOTFS_DIR}/usr/share/doc/iulinux/third-party/panel-colorizer"
-dock_preset="${colorizer_root}/contents/ui/presets/IULinux Dock/settings.json"
+# Phase L uses native widgets and preserves existing panels. Do not require
+# the retired performance plasmoid or third-party Panel Colorizer.
 layout="${ROOTFS_DIR}/usr/share/plasma/look-and-feel/com.iulinux.desktop/contents/layouts/org.kde.plasma.desktop-layout.js"
-
-[[ -f "${colorizer_root}/metadata.json" ]] ||
-    fail "Panel Colorizer metadata missing"
-
-grep -Eq '"Id"[[:space:]]*:[[:space:]]*"luisbocanegra\.panel\.colorizer"'     "${colorizer_root}/metadata.json" ||
-    fail "Panel Colorizer plugin ID mismatch"
-
-grep -Eq '"Version"[[:space:]]*:[[:space:]]*"8\.0\.0"'     "${colorizer_root}/metadata.json" ||
-    fail "Panel Colorizer version mismatch"
-
-grep -Eq '"License"[[:space:]]*:[[:space:]]*"GPL-3\.0"'     "${colorizer_root}/metadata.json" ||
-    fail "Panel Colorizer license metadata mismatch"
-
-[[ -f "${colorizer_doc}/LICENSE" ]] ||
-    fail "Panel Colorizer license file missing"
-
-[[ -f "${colorizer_doc}/NOTICE" ]] ||
-    fail "Panel Colorizer notice missing"
-
-[[ -f "${dock_preset}" ]] ||
-    fail "IULinux Dock preset missing"
-
-dock_sha256="$(
-    sha256sum "${dock_preset}" |
-        awk '{print $1}'
-)"
-
-[[ "${dock_sha256}" == "617cb212687b4d6106d384106c24b0366e4579066bebe18ccf4afdd2dfd1bdc0" ]] ||
-    fail "IULinux Dock preset checksum mismatch"
-
-[[ -f "${layout}" ]] ||
-    fail "IULinux Plasma layout missing"
-
-[[ "$(grep -c '^[[:space:]]*addGap();[[:space:]]*$' "${layout}")" -eq 2 ]] ||
-    fail "IULinux dock does not contain exactly two spacer boundaries"
-
-grep -A1 '"length",' "${layout}" |
-    grep -Eq '^[[:space:]]*40[[:space:]]*$' ||
-    fail "IULinux dock spacer length is not 40 px"
-
-grep -Fq 'tasks.currentConfigGroup = ["General"];' "${layout}" ||
-    fail "Icons-only Task Manager configuration group is not General"
-
-! grep -Fq '"separateLaunchers"' "${layout}" ||
-    fail "Icons-only Task Manager contains unsupported separateLaunchers override"
-
-grep -Fq '"luisbocanegra.panel.colorizer"' "${layout}" ||
-    fail "Panel Colorizer is not present in IULinux panel layout"
-
-grep -A1 '"hideWidget",' "${layout}" |
-    grep -Eq '^[[:space:]]*true[[:space:]]*$' ||
-    fail "Panel Colorizer controller is not hidden"
-
-grep -A1 '"islandsEnabled",' "${layout}" |
-    grep -Eq '^[[:space:]]*true[[:space:]]*$' ||
-    fail "Panel Colorizer widget islands are not enabled"
-
-grep -A1 '"islandSeparatorWidget",' "${layout}" |
-    grep -Fq '"org.kde.plasma.panelspacer"' ||
-    fail "Panel Colorizer does not use native Plasma spacers"
-
-grep -A1 '"islandSeparatorPairing",' "${layout}" |
-    grep -Eq '^[[:space:]]*false[[:space:]]*$' ||
-    fail "Panel Colorizer separator pairing is enabled"
-
-grep -A1 '"blacklistIslandSeparator",' "${layout}" |
-    grep -Eq '^[[:space:]]*true[[:space:]]*$' ||
-    fail "Panel Colorizer spacer blacklist is disabled"
-
-grep -Fq '/usr/share/plasma/plasmoids/luisbocanegra.panel.colorizer/contents/ui/presets/IULinux Dock'     "${layout}" ||
-    fail "IULinux Dock preset is not configured for automatic loading"
+[[ -f "${layout}" ]] || fail "IULinux Plasma layout missing"
+grep -Fq 'if (panels().length > 0)' "${layout}" || fail "Existing panel preservation missing"
+grep -Fq 'screenWidth(dock.screen)' "${layout}" || fail "Adaptive panel geometry missing"
+grep -Fq 'p.floating = true' "${layout}" || fail "Floating panel defaults missing"
+grep -Fq 'tasks.currentConfigGroup = ["General"];' "${layout}" || fail "Task Manager configuration group missing"
+! grep -Fq 'luisbocanegra.panel.colorizer' "${layout}" || fail "Retired Panel Colorizer referenced by layout"
+! grep -Fq 'com.iulinux.performance' "${layout}" || fail "Retired performance plasmoid referenced by layout"
+! grep -Fq 'separateLaunchers' "${layout}" || fail "Unsupported Task Manager override"
 
 terminal="$(
     readlink \

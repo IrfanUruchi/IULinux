@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "enabled": false,
+  "ac_profile": "balanced",
+  "battery_profile": "power-saver",
+  "low_battery": {
+    "enabled": true,
+    "threshold_percent": 20,
+    "hysteresis_percent": 5,
+    "profile": "power-saver"
+  },
+  "poll_interval_seconds": 5
+}

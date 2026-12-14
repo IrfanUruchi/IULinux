@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=IULinux Display Power Profiles
+Comment=Apply explicitly enabled per-display power-source profiles
+Exec=/usr/lib/iulinux/iulinux-display-status watch-power
+OnlyShowIn=KDE;
+Terminal=false
+StartupNotify=false

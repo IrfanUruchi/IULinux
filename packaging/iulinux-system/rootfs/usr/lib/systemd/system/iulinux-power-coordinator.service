@@ -1,0 +1,33 @@
+[Unit]
+Description=IULinux exclusive generic platform-profile coordinator
+After=dbus.service
+ConditionPathExists=/etc/iulinux/power-coordinator.enabled
+
+[Service]
+Type=dbus
+BusName=org.iulinux.PowerCoordinator1
+ExecStart=/usr/bin/python3 -I /usr/lib/iulinux/power_coordinator/service.py
+User=root
+Group=root
+UMask=0077
+StateDirectory=iulinux-power-coordinator
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
+# This is the sole intended writable sysfs attribute. Do not enable the unit
+# until an administrator has validated and isolated the generic platform.
+ReadOnlyPaths=/sys
+ReadWritePaths=/sys/firmware/acpi/platform_profile
+TimeoutStartSec=45
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

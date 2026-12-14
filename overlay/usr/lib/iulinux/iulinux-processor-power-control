@@ -143,6 +143,46 @@ def run_json_helper(
     return data
 
 
+def positive_power(value):
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError("Invalid positive power value")
+    return value
+
+
+def whole_positive(value):
+    value = positive_power(value)
+    if int(value) != value:
+        raise ValueError("Expected positive whole watts")
+    return int(value)
+
+
+def effective_range(policy, detected):
+    if not isinstance(policy, dict) or not isinstance(detected, dict):
+        raise ValueError("Missing power range")
+    if policy.get("max_source") != "detected-role":
+        raise ValueError("Unsupported policy maximum source")
+    minimum = positive_power(policy.get("min"))
+    hardware_min = detected.get("min_w")
+    if hardware_min is not None:
+        minimum = max(minimum, positive_power(hardware_min))
+    maximum = positive_power(detected.get("max_w"))
+    source = detected.get("max_source")
+    if source not in {"selected-explicit-max", "peer-role-limit", "current-role-limit"}:
+        raise ValueError("Unknown detected maximum source")
+    if (source == "peer-role-limit" and "max" not in policy
+            and policy.get("allow_peer_role_limit") is not True):
+        raise ValueError("Peer-derived limits require an explicit policy allowance")
+    if "max" in policy:
+        maximum = min(maximum, positive_power(policy["max"]))
+    step = whole_positive(policy.get("step"))
+    lower, upper = math.ceil(minimum), math.floor(maximum)
+    if upper < lower:
+        raise ValueError("Empty power range")
+    # The step lattice is anchored at the effective minimum, as in the existing writer.
+    upper = lower + ((upper - lower) // step) * step
+    return lower, upper, step
+
+
 def require_policy():
     report = run_json_helper(
         POLICY_HELPER,
@@ -189,6 +229,9 @@ def require_policy():
             "is unavailable."
         )
 
+    if policy.get("status") not in {"experimental", "validated"}:
+        fail("The matching processor policy does not authorize session control.")
+
     control = policy.get(
         "session_control"
     )
@@ -202,19 +245,13 @@ def require_policy():
             "session control."
         )
 
-    if not control.get(
-        "development_enabled",
-        False,
-    ):
+    if control.get("development_enabled") is not True:
         fail(
             "Processor session control is disabled "
             "by policy."
         )
 
-    if control.get(
-        "persistence",
-        True,
-    ):
+    if control.get("persistence") is not False:
         fail(
             "Refusing a development policy that "
             "requests persistent processor limits."
@@ -234,13 +271,8 @@ def require_policy():
         )
 
     try:
-        pl1_w = int(
-            recommended["pl1_w"]
-        )
-
-        pl2_w = int(
-            recommended["pl2_w"]
-        )
+        pl1_w = whole_positive(recommended["pl1_w"])
+        pl2_w = whole_positive(recommended["pl2_w"])
     except Exception:
         fail(
             "Recommended processor limits are invalid."
@@ -270,6 +302,9 @@ def require_status(
         STATUS_HELPER,
         "processor power detector",
     )
+
+    if status.get("capability_detected") is not True:
+        fail("Processor power detection is unavailable.")
 
     domain = status.get(
         "selected_domain"
@@ -325,6 +360,9 @@ def require_status(
             "This development writer currently "
             "supports Intel RAPL MMIO only."
         )
+
+    if domain.get("enabled") == 0:
+        fail("The selected processor power domain is disabled.")
 
     return (
         status,
@@ -588,6 +626,8 @@ def apply_target(
         domain,
         pl2_index,
     )
+    if pl1_path.resolve() == pl2_path.resolve():
+        fail("PL1 and PL2 resolve to the same control file.")
 
     before_pl1 = read_limit(
         pl1_path
@@ -630,8 +670,12 @@ def apply_target(
             target_pl2,
             inject_failure=inject_failure,
         )
+        after_pl1 = read_limit(pl1_path)
+        after_pl2 = read_limit(pl2_path)
+        if (after_pl1, after_pl2) != (target_pl1, target_pl2):
+            raise RuntimeError("Processor power limits changed after successful readback.")
 
-    except Exception as exc:
+    except (Exception, SystemExit) as exc:
         original_error = str(
             exc
         )
@@ -647,7 +691,10 @@ def apply_target(
                 inject_failure=False,
             )
 
-        except Exception as rollback_exc:
+            if (read_limit(pl1_path), read_limit(pl2_path)) != (before_pl1, before_pl2):
+                raise RuntimeError("Rollback pair readback failed.")
+
+        except (Exception, SystemExit) as rollback_exc:
             rollback_error = str(
                 rollback_exc
             )
@@ -666,24 +713,6 @@ def apply_target(
             "Previous limits were restored. "
             + original_error,
             70,
-        )
-
-    after_pl1 = read_limit(
-        pl1_path
-    )
-
-    after_pl2 = read_limit(
-        pl2_path
-    )
-
-    if (
-        after_pl1 != target_pl1
-        or after_pl2 != target_pl2
-    ):
-        fail(
-            "Processor power limits changed after "
-            "successful readback.",
-            74,
         )
 
     result = {
@@ -761,12 +790,9 @@ def custom_spec(
             "enabled by policy."
         )
 
-    detected_ranges = (
-        status_report.get(
-            "control_ranges"
-        )
-        or {}
-    )
+    detected_ranges = status_report.get("control_ranges")
+    if not isinstance(detected_ranges, dict):
+        fail("Detected processor power ranges are unavailable.")
 
     result = {}
 
@@ -786,80 +812,11 @@ def custom_spec(
                 f"Custom {key} policy is invalid."
             )
 
-        if (
-            raw.get(
-                "max_source"
-            )
-            != "detected-role"
-        ):
-            fail(
-                f"Custom {key} must use "
-                "the detected PL role ceiling."
-            )
-
-        detected = (
-            detected_ranges.get(
-                key
-            )
-            or {}
-        )
-
+        detected = detected_ranges.get(key)
         try:
-            minimum = int(
-                raw["min"]
-            )
-
-            step = int(
-                raw["step"]
-            )
-
-            maximum = int(
-                math.floor(
-                    float(
-                        detected["max_w"]
-                    )
-                )
-            )
-
-        except Exception:
-            fail(
-                f"Custom {key} range is unavailable."
-            )
-
-        detected_minimum = (
-            detected.get(
-                "min_w"
-            )
-        )
-
-        if detected_minimum is not None:
-            try:
-                detected_minimum = int(
-                    math.ceil(
-                        float(
-                            detected_minimum
-                        )
-                    )
-                )
-
-                minimum = max(
-                    minimum,
-                    detected_minimum,
-                )
-
-            except Exception:
-                fail(
-                    f"Detected {key} minimum is invalid."
-                )
-
-        if (
-            minimum <= 0
-            or maximum < minimum
-            or step <= 0
-        ):
-            fail(
-                f"Custom {key} range failed validation."
-            )
+            minimum, maximum, step = effective_range(raw, detected)
+        except (ValueError, TypeError, OverflowError) as exc:
+            fail(f"Custom {key} range is unavailable: {exc}")
 
         result[key] = {
             "min":
@@ -904,6 +861,740 @@ def validate_custom_value(
         )
 
 
+
+# Persistent-policy validation is deliberately separate from the
+# existing session-only privileged command interface.
+#
+# No hardware operations, filesystem writes or authorization
+# decisions based on user QSettings are performed here.
+
+def persistent_policy_binding(policy_report, machine_id):
+    import hashlib
+
+    if type(machine_id) is not str or not machine_id:
+        raise ValueError("Missing installation identity")
+
+    if (
+        policy_report.get("capability_detected") is not True
+        or policy_report.get("policy_match") is not True
+        or policy_report.get("firmware_validated") is not True
+        or policy_report.get("policy_status") != "validated"
+    ):
+        raise ValueError("Persistent processor policy requires validated hardware")
+
+    policy = policy_report.get("policy")
+    permissions = policy_report.get("effective_permissions")
+    identity = policy_report.get("machine")
+    backend = policy_report.get("backend")
+    policy_id = policy_report.get("policy_id")
+
+    if not all(isinstance(item, dict) for item in
+               (policy, permissions, identity, backend)):
+        raise ValueError("Incomplete persistent policy identity")
+
+    if policy.get("status") != "validated":
+        raise ValueError("Experimental policies cannot persist")
+
+    declared = policy.get("permissions")
+
+    if not isinstance(declared, dict):
+        raise ValueError("Missing declared permissions")
+
+    for field in ("controls", "persistence"):
+        if (
+            permissions.get(field) is not True
+            or declared.get(field) is not True
+        ):
+            raise ValueError("Persistent processor controls are not authorized")
+
+    if type(policy_id) is not str or not policy_id.strip():
+        raise ValueError("Missing policy identifier")
+
+    required = (
+        "sys_vendor",
+        "product_name",
+        "board_name",
+        "bios_version",
+        "cpu_model",
+        "architecture",
+    )
+
+    if any(
+        type(identity.get(field)) is not str
+        or not identity[field].strip()
+        for field in required
+    ):
+        raise ValueError("Incomplete hardware or firmware identity")
+
+    if (
+        backend.get("backend_id") != "intel-rapl-mmio"
+        or backend.get("semantics") != "intel-rapl"
+        or type(backend.get("domain_name")) is not str
+        or not backend["domain_name"]
+    ):
+        raise ValueError("Persistent backend is not qualified")
+
+    material = {
+        "machine_id": machine_id,
+        "machine": identity,
+        "backend": backend,
+        "policy_id": policy_id,
+        "policy": policy,
+    }
+
+    encoded = json.dumps(
+        material,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_persistent_pair(policy_report, status_report, pl1, pl2):
+    if type(pl1) is not int or type(pl2) is not int:
+        raise ValueError("Persistent limits require integer watts")
+
+    if not 0 < pl1 <= pl2:
+        raise ValueError("Invalid PL1/PL2 ordering")
+
+    if status_report.get("capability_detected") is not True:
+        raise ValueError("Processor capability unavailable")
+
+    domain = status_report.get("selected_domain")
+    backend = policy_report.get("backend") or {}
+
+    if (
+        not isinstance(domain, dict)
+        or domain.get("enabled") != 1
+        or domain.get("backend_id") != backend.get("backend_id")
+        or domain.get("name") != backend.get("domain_name")
+        or domain.get("semantics") != backend.get("semantics")
+    ):
+        raise ValueError("Persistent processor backend changed")
+
+    policy = policy_report["policy"]
+    control = policy.get("session_control")
+
+    if not isinstance(control, dict):
+        raise ValueError("Missing processor range policy")
+
+    custom = control.get("custom")
+    detected = status_report.get("control_ranges")
+
+    if not isinstance(custom, dict) or not isinstance(detected, dict):
+        raise ValueError("Persistent power ranges unavailable")
+
+    for role, value in (("pl1_w", pl1), ("pl2_w", pl2)):
+        spec = custom.get(role)
+        actual = detected.get(role)
+
+        if not isinstance(actual, dict):
+            raise ValueError("Missing detected power range")
+
+        # A current session limit is not sufficient evidence of
+        # a hardware ceiling for unattended startup enforcement.
+        if actual.get("max_source") not in {
+            "selected-explicit-max", "peer-role-limit"
+        }:
+            raise ValueError("Persistent hardware ceiling unavailable")
+
+        minimum, maximum, step = effective_range(spec, actual)
+
+        if (
+            not minimum <= value <= maximum
+            or (value - minimum) % step
+        ):
+            raise ValueError("Persistent power limit outside validated range")
+
+    return {"pl1_w": pl1, "pl2_w": pl2}
+
+
+def build_persistent_policy(
+    policy_report, status_report, machine_id, pl1, pl2
+):
+    binding = persistent_policy_binding(policy_report, machine_id)
+
+    pair = validate_persistent_pair(
+        policy_report, status_report, pl1, pl2
+    )
+
+    return {
+        "schema_version": 1,
+        "binding": binding,
+        "policy_id": policy_report["policy_id"],
+        **pair,
+    }
+
+
+def validate_persistent_policy(
+    saved, policy_report, status_report, machine_id
+):
+    if type(saved) is not dict or set(saved) != {
+        "schema_version",
+        "binding",
+        "policy_id",
+        "pl1_w",
+        "pl2_w",
+    }:
+        raise ValueError("Malformed persistent processor policy")
+
+    if (
+        type(saved["schema_version"]) is not int
+        or saved["schema_version"] != 1
+    ):
+        raise ValueError("Unsupported persistent policy schema")
+
+    expected = build_persistent_policy(
+        policy_report,
+        status_report,
+        machine_id,
+        saved["pl1_w"],
+        saved["pl2_w"],
+    )
+
+    if saved != expected:
+        raise ValueError("Persistent processor policy identity changed")
+
+    return {
+        "pl1_w": expected["pl1_w"],
+        "pl2_w": expected["pl2_w"],
+    }
+
+
+
+# Protected persistent policy storage.
+#
+# This layer performs no authorization, service activation,
+# hardware writes or boot-time restoration.
+#
+# Production callers must obtain explicit administrator
+# authorization before constructing or replacing a policy.
+
+PERSISTENT_POLICY_NAME = "processor-power-persistent.json"
+PERSISTENT_POLICY_MAX_BYTES = 4096
+
+
+def open_root_policy_directory():
+    """Open the fixed production directory without following symlinks."""
+    import stat
+
+    if os.geteuid() != 0:
+        raise PermissionError("Root authorization required")
+
+    flags = (
+        os.O_RDONLY | os.O_DIRECTORY |
+        os.O_NOFOLLOW | os.O_CLOEXEC
+    )
+
+    fd = os.open("/", flags)
+
+    try:
+        for component in ("etc", "iulinux"):
+            info = os.fstat(fd)
+
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or info.st_uid != 0
+                or info.st_mode & 0o022
+            ):
+                raise ValueError("Unsafe policy directory ancestor")
+
+            child = os.open(
+                component, flags, dir_fd=fd
+            )
+
+            os.close(fd)
+            fd = child
+
+        require_policy_directory(fd, 0)
+        return fd
+
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def require_policy_directory(directory_fd, owner):
+    import stat
+
+    info = os.fstat(directory_fd)
+
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or info.st_uid != owner
+        or info.st_mode & 0o022
+    ):
+        raise ValueError("Unsafe persistent policy directory")
+
+
+def require_policy_file(info, owner):
+    import stat
+
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != owner
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != 0o600
+        or not 0 < info.st_size <= PERSISTENT_POLICY_MAX_BYTES
+    ):
+        raise ValueError("Unsafe persistent policy file")
+
+
+def unique_policy_fields(pairs):
+    result = {}
+
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate persistent policy field")
+
+        result[key] = value
+
+    return result
+
+
+def validate_policy_record_shape(record):
+    import re
+
+    if type(record) is not dict or set(record) != {
+        "schema_version",
+        "binding",
+        "policy_id",
+        "pl1_w",
+        "pl2_w",
+    }:
+        raise ValueError("Malformed persistent policy record")
+
+    if (
+        type(record["schema_version"]) is not int
+        or record["schema_version"] != 1
+    ):
+        raise ValueError("Unsupported persistent policy schema")
+
+    if (
+        type(record["binding"]) is not str
+        or not re.fullmatch(
+            r"[0-9a-f]{64}", record["binding"]
+        )
+    ):
+        raise ValueError("Malformed hardware binding")
+
+    if (
+        type(record["policy_id"]) is not str
+        or not record["policy_id"].strip()
+        or len(record["policy_id"]) > 256
+    ):
+        raise ValueError("Invalid persistent policy identifier")
+
+    pl1 = record["pl1_w"]
+    pl2 = record["pl2_w"]
+
+    if (
+        type(pl1) is not int
+        or type(pl2) is not int
+        or not 0 < pl1 <= pl2
+    ):
+        raise ValueError("Invalid stored processor limits")
+
+    return record
+
+
+def read_policy_record(directory_fd, owner):
+    require_policy_directory(directory_fd, owner)
+
+    try:
+        fd = os.open(
+            PERSISTENT_POLICY_NAME,
+            os.O_RDONLY | os.O_NOFOLLOW |
+            os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=directory_fd,
+        )
+    except FileNotFoundError:
+        return None
+
+    with os.fdopen(fd, "rb") as stream:
+        require_policy_file(
+            os.fstat(stream.fileno()), owner
+        )
+
+        payload = stream.read(
+            PERSISTENT_POLICY_MAX_BYTES + 1
+        )
+
+    if len(payload) > PERSISTENT_POLICY_MAX_BYTES:
+        raise ValueError("Persistent policy is oversized")
+
+    record = json.loads(
+        payload.decode("utf-8"),
+        object_pairs_hook=unique_policy_fields,
+    )
+
+    return validate_policy_record_shape(record)
+
+
+
+PERSISTENT_POLICY_LOCK = ".processor-power-persistent.lock"
+
+
+def acquire_policy_store_lock(directory_fd, owner):
+    import stat
+
+    require_policy_directory(directory_fd, owner)
+
+    fd = os.open(
+        PERSISTENT_POLICY_LOCK,
+        os.O_RDONLY | os.O_CREAT |
+        os.O_NOFOLLOW | os.O_NONBLOCK |
+        os.O_CLOEXEC,
+        0o600,
+        dir_fd=directory_fd,
+    )
+
+    try:
+        info = os.fstat(fd)
+
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != owner
+            or info.st_nlink != 1
+            or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_size != 0
+        ):
+            raise ValueError("Unsafe persistent policy lock")
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def store_persistent_policy(
+    directory_fd,
+    owner,
+    policy_report,
+    status_report,
+    machine_id,
+    pl1,
+    pl2,
+):
+    import secrets
+
+    candidate = build_persistent_policy(
+        policy_report, status_report, machine_id,
+        pl1, pl2
+    )
+
+    validate_policy_record_shape(candidate)
+
+    payload = (
+        json.dumps(
+            candidate,
+            sort_keys=True,
+            allow_nan=False,
+            separators=(",", ":"),
+        ) + "\n"
+    ).encode("utf-8")
+
+    if len(payload) > PERSISTENT_POLICY_MAX_BYTES:
+        raise ValueError("Persistent policy is oversized")
+
+    lock_fd = acquire_policy_store_lock(
+        directory_fd, owner
+    )
+
+    temporary = None
+
+    try:
+        # Never overwrite a symlink, hardlink, malformed
+        # record or otherwise unsafe administrator state.
+        read_policy_record(directory_fd, owner)
+
+        name = (
+            ".processor-power-"
+            + secrets.token_hex(16)
+        )
+
+        fd = os.open(
+            name,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL |
+            os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=directory_fd,
+        )
+
+        temporary = name
+
+        with os.fdopen(fd, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+            require_policy_file(
+                os.fstat(stream.fileno()), owner
+            )
+
+        os.replace(
+            temporary,
+            PERSISTENT_POLICY_NAME,
+            src_dir_fd=directory_fd,
+            dst_dir_fd=directory_fd,
+        )
+
+        temporary = None
+
+        # Failure after rename is ambiguous: report failure,
+        # never claim durable success or replay automatically.
+        os.fsync(directory_fd)
+
+        observed = read_policy_record(directory_fd, owner)
+
+        if observed != candidate:
+            raise RuntimeError("Persistent policy readback failed")
+
+        return observed
+
+    finally:
+        try:
+            if temporary is not None:
+                os.unlink(temporary, dir_fd=directory_fd)
+        finally:
+            os.close(lock_fd)
+
+
+def load_authorized_persistent_policy(
+    directory_fd,
+    owner,
+    policy_report,
+    status_report,
+    machine_id,
+):
+    lock_fd = acquire_policy_store_lock(
+        directory_fd, owner
+    )
+
+    try:
+        saved = read_policy_record(directory_fd, owner)
+
+        if saved is None:
+            return None
+
+        return validate_persistent_policy(
+            saved, policy_report, status_report,
+            machine_id
+        )
+
+    finally:
+        os.close(lock_fd)
+
+
+
+def revoke_persistent_policy(directory_fd, owner):
+    """Remove future restoration consent without touching hardware."""
+
+    lock_fd = acquire_policy_store_lock(
+        directory_fd, owner
+    )
+
+    try:
+        try:
+            info = os.stat(
+                PERSISTENT_POLICY_NAME,
+                dir_fd=directory_fd,
+                follow_symlinks=False,
+            )
+        except FileNotFoundError:
+            return False
+
+        # A stale binding or malformed JSON must not prevent
+        # revocation of an otherwise safe policy file.
+        require_policy_file(info, owner)
+
+        os.unlink(
+            PERSISTENT_POLICY_NAME,
+            dir_fd=directory_fd,
+        )
+
+        # If this fails, removal durability is uncertain.
+        # Do not claim success or recreate the old consent.
+        os.fsync(directory_fd)
+
+        return True
+
+    finally:
+        os.close(lock_fd)
+
+
+
+# Persistent restoration transaction.
+#
+# This function has no installed CLI or service entry point.
+# The future production adapter must establish real exclusive
+# ownership and serialize the existing hardware writer.
+#
+# A callback is not itself proof of hardware ownership.
+
+def persistent_observed_pair(status):
+    import math
+
+    ranges = status.get("control_ranges")
+
+    if not isinstance(ranges, dict):
+        raise ValueError("Processor readback unavailable")
+
+    result = {}
+
+    for role in ("pl1_w", "pl2_w"):
+        entry = ranges.get(role)
+
+        if not isinstance(entry, dict):
+            raise ValueError("Missing processor readback")
+
+        value = entry.get("current_w")
+
+        if (
+            type(value) not in (int, float)
+            or not math.isfinite(value)
+            or value <= 0
+        ):
+            raise ValueError("Invalid processor readback")
+
+        result[role] = value
+
+    if result["pl1_w"] > result["pl2_w"]:
+        raise ValueError("Inconsistent processor readback")
+
+    return result
+
+
+def restore_persistent_transaction(
+    directory_fd,
+    owner,
+    *,
+    reports,
+    machine_identity,
+    authority,
+    apply,
+):
+    """Restore a saved policy once under a shared consent lock.
+
+    Authority must return a validated, stable ownership token.
+    The writer must independently recheck that token at write
+    time and use the existing hardware transaction safeguards.
+
+    No automatic retry or blind rollback is performed here.
+    """
+
+    lock_fd = acquire_policy_store_lock(
+        directory_fd, owner
+    )
+
+    try:
+        saved = read_policy_record(directory_fd, owner)
+
+        if saved is None:
+            return {
+                "status": "not-enrolled",
+                "write_attempted": False,
+                "hardware_verified": False,
+            }
+
+        def require_authority():
+            token = authority()
+
+            if (
+                type(token) is not str
+                or not token.strip()
+                or len(token) > 256
+            ):
+                raise RuntimeError(
+                    "Exclusive processor authority unavailable"
+                )
+
+            return token
+
+        def observe(expected_owner):
+            if require_authority() != expected_owner:
+                raise RuntimeError(
+                    "Processor authority changed"
+                )
+
+            policy, status = reports()
+
+            pair = validate_persistent_policy(
+                saved,
+                policy,
+                status,
+                machine_identity(),
+            )
+
+            observed = persistent_observed_pair(status)
+
+            if require_authority() != expected_owner:
+                raise RuntimeError(
+                    "Processor authority changed during readback"
+                )
+
+            return pair, observed
+
+        # Errors before the first write are fail-closed.
+        token = require_authority()
+
+        desired, before = observe(token)
+
+        attempted = False
+
+        try:
+            if before != desired:
+                if require_authority() != token:
+                    raise RuntimeError(
+                        "Processor authority changed before write"
+                    )
+
+                # Once the writer has been entered, its outcome
+                # may be ambiguous even if it raises an error.
+                attempted = True
+
+                apply(dict(desired), token)
+
+            # Always perform fresh post-operation discovery,
+            # including when the hardware already matched.
+            confirmed, after = observe(token)
+
+            if confirmed != desired or after != desired:
+                raise RuntimeError(
+                    "Persistent processor readback mismatch"
+                )
+
+            return {
+                "status": (
+                    "applied" if attempted
+                    else "already-applied"
+                ),
+                "write_attempted": attempted,
+                "hardware_verified": True,
+                "pl1_w": desired["pl1_w"],
+                "pl2_w": desired["pl2_w"],
+            }
+
+        except (Exception, SystemExit):
+            # Existing helper failures may use SystemExit.
+            # Never translate an uncertain write into success.
+            # No retry and no independent rollback here.
+            return {
+                "status": "uncertain",
+                "write_attempted": attempted,
+                "hardware_verified": False,
+            }
+
+    finally:
+        os.close(lock_fd)
+
+
 def apply_recommended():
     (
         policy_report,
@@ -912,11 +1603,15 @@ def apply_recommended():
     ) = require_policy()
 
     (
-        _status,
+        status,
         domain,
     ) = require_status(
         policy_report
     )
+
+    specs = custom_spec(policy_report, status)
+    validate_custom_value(recommended_pl1_w, specs["pl1_w"], "Recommended PL1")
+    validate_custom_value(recommended_pl2_w, specs["pl2_w"], "Recommended PL2")
 
     apply_target(
         policy_report,
@@ -994,6 +1689,8 @@ def apply_custom(
 
 
 def main():
+    if TESTING and os.geteuid() == 0:
+        fail("Processor power test overrides are not permitted as root.", 77)
     if not TESTING:
         if os.geteuid() != 0:
             fail(

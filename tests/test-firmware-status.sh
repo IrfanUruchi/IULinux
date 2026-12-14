@@ -8,7 +8,7 @@ ROOT="$(
     pwd
 )"
 
-HELPER="$ROOT/overlay/usr/lib/iulinux/iulinux-firmware-status"
+HELPER="$ROOT/packaging/iulinux-system/rootfs/usr/lib/iulinux/iulinux-firmware-status"
 
 TMP="$(mktemp -d)"
 
@@ -230,7 +230,9 @@ assert system["is_upgrade"] is True
 assert system["reviewable"] is True
 
 assert dbx["signed_payload"] is True
-assert dbx["reviewable"] is True
+assert dbx["reviewable"] is False
+assert dbx["secure_boot_database"] is True
+assert data["pending_activation_count"] == 0
 
 print("[PASS] tolerant fwupdmgr JSON parser")
 print("[PASS] LVFS metadata freshness")

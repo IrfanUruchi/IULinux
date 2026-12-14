@@ -1,0 +1,76 @@
+#!/usr/bin/python3 -I
+"""Back up saved Plasma panel configuration without changing the desktop."""
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import tempfile
+import sys
+
+FILES = ("plasma-org.kde.plasma.desktop-appletsrc", "plasmashellrc")
+
+
+def xdg_path(key, default):
+    value = os.environ.get(key, "")
+    return Path(value) if os.path.isabs(value) else Path.home() / default
+
+
+def snapshot(source, target):
+    # Refuse links and special files, and detect modifications during the read.
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode):
+            raise ValueError(f"Not a regular configuration file: {source}")
+        data = stream.read(32 * 1024 * 1024 + 1)
+        after = os.fstat(stream.fileno())
+        if len(data) > 32 * 1024 * 1024:
+            raise ValueError(f"Configuration file exceeds backup limit: {source}")
+        if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError(f"Configuration changed during backup: {source}")
+    with target.open("xb") as dest:
+        os.fchmod(dest.fileno(), 0o600)
+        dest.write(data)
+    return {"name": source.name, "bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def main():
+    if os.geteuid() == 0:
+        sys.exit("Run as your normal desktop user, never with sudo.")
+    if len(sys.argv) != 1:
+        sys.exit("Usage: iulinux-dock-backup")
+    os.umask(0o077)
+    config = xdg_path("XDG_CONFIG_HOME", ".config")
+    state = xdg_path("XDG_STATE_HOME", ".local/state") / "iulinux" / "dock-backups"
+    state.mkdir(mode=0o700, parents=True, exist_ok=True)
+    directory = Path(tempfile.mkdtemp(prefix="dock-v1-", dir=state))
+    try:
+        entries = []
+        for name in FILES:
+            try:
+                entries.append(snapshot(config / name, directory / name))
+            except FileNotFoundError:
+                if name == FILES[0]:
+                    raise
+        manifest = {"format": 1, "files": entries,
+                    "scope": "saved Plasma configuration only"}
+        with (directory / "manifest.json").open("x", encoding="utf-8") as stream:
+            json.dump(manifest, stream, indent=2)
+            stream.write("\n")
+    except (OSError, ValueError) as exc:
+        # Only remove files inside the private directory just created here.
+        for path in directory.iterdir():
+            path.unlink()
+        directory.rmdir()
+        sys.exit(f"Backup failed: {exc}")
+    print(f"Saved configuration backup: {directory}")
+    print("This is not a live-session snapshot. Log out of Plasma before backup")
+    print("and restoration for the most consistent saved configuration.")
+    print("See /usr/share/doc/iulinux-desktop/dock-migration.txt for next steps.")
+
+
+if __name__ == "__main__":
+    main()

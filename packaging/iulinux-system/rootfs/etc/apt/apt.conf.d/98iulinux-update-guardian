@@ -1,0 +1,4 @@
+// IULinux boot-critical transaction protection. Administrator-editable conffile.
+DPkg::Pre-Install-Pkgs { "/usr/lib/iulinux/iulinux-update-guardian"; };
+DPkg::Tools::options::/usr/lib/iulinux/iulinux-update-guardian::Version "3";
+DPkg::Tools::options::/usr/lib/iulinux/iulinux-update-guardian::InfoFD "0";

@@ -1,0 +1,361 @@
+#!/usr/bin/python3
+"""Read-only, bounded health snapshot; never emit raw command output or identifiers."""
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+
+LIB = Path(__file__).resolve().parent
+STATES = {'initializing', 'starting', 'running', 'degraded', 'maintenance', 'stopping', 'offline', 'unknown'}
+DRIVERS = {'i915', 'xe', 'amdgpu', 'radeon', 'nvidia', 'nouveau', 'virtio_gpu', 'vmwgfx', 'qxl', 'ast', 'mgag200', 'vfio-pci'}
+
+
+def run(*args):
+    try:
+        p = subprocess.run(args, capture_output=True, text=True, errors='replace',
+                           timeout=4, check=False, env={'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'SYSTEMD_COLORS': '0'})
+        return p.returncode, p.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None, ''
+
+
+def row(label, state, detail):
+    return {'label': label, 'state': state, 'detail': detail}
+
+
+def services():
+    rc, text = run('/usr/bin/systemctl', 'is-system-running')
+    state = text.strip()
+    if state not in STATES or rc not in (0, 1):
+        result = row('System manager', 'unknown', 'System state unavailable')
+    else:
+        result = row('System manager', 'ok' if state == 'running' else 'attention' if state == 'degraded' else 'unknown', state)
+    rc, text = run('/usr/bin/systemctl', 'list-units', '--state=failed', '--type=service', '--no-legend', '--no-pager', '--plain', '--full')
+    lines = [line.split() for line in text.splitlines() if line.strip()]
+    if rc != 0 or any(len(fields) < 4 or not fields[0].endswith('.service') or fields[2] != 'failed' for fields in lines):
+        failed = row('Failed services', 'unknown', 'Failed-service query unavailable')
+    else:
+        failed = row('Failed services', 'attention' if lines else 'ok', f'{len(lines)} failed system services')
+    return [result, failed]
+
+
+def packages():
+    rc, text = run('/usr/bin/dpkg', '--audit')
+    audit = row('Package database', 'unknown', 'dpkg audit unavailable') if rc != 0 else row('Package database', 'attention' if text.strip() else 'ok', 'dpkg reported issues' if text.strip() else 'No issues reported by dpkg audit')
+    rc, text = run('/usr/bin/apt', 'list', '--upgradable')
+    lines = [line for line in text.splitlines() if line.strip() and not line.startswith('Listing...')]
+    if rc != 0 or any(not re.match(r'^[a-z0-9][a-z0-9+.-]*/\S+\s+\S+\s+\S+', line) for line in lines):
+        updates = row('Cached updates', 'unknown', 'APT cache query unavailable')
+    else:
+        updates = row('Cached updates', 'info', f'{len(lines)} upgradable entries in local APT cache; freshness not checked')
+    try:
+        Path('/run/reboot-required').stat()
+        reboot = row('Restart flag', 'attention', 'System restart requested')
+    except FileNotFoundError:
+        reboot = row('Restart flag', 'info', 'No restart flag found')
+    except OSError:
+        reboot = row('Restart flag', 'unknown', 'Restart flag unavailable')
+    return [audit, updates, reboot]
+
+
+def storage():
+    try:
+        s = os.statvfs('/')
+        if s.f_blocks <= 0 or s.f_frsize <= 0 or not 0 <= s.f_bavail <= s.f_blocks:
+            raise ValueError('invalid capacity')
+        free = s.f_bavail * s.f_frsize / 2**30
+        percent = 100 * s.f_bavail / s.f_blocks
+        return row('Root filesystem', 'attention' if percent < 10 else 'info', f'{free:.1f} GiB available ({percent:.1f}% of total); SMART not checked')
+    except (OSError, ValueError):
+        return row('Root filesystem', 'unknown', 'Capacity unavailable')
+
+
+def hardware():
+    release = platform.release()
+    # Do not expose arbitrary custom kernel build strings in shareable reports.
+    version = re.match(r'^\d+\.\d+\.\d+', release)
+    kernel = row('Kernel version', 'info' if version else 'unknown', version.group() if version else 'Unavailable')
+    try:
+        Path('/sys/firmware/efi').stat()
+        boot = row('Firmware boot mode', 'info', 'UEFI detected')
+    except FileNotFoundError:
+        boot = row('Firmware boot mode', 'unknown', 'UEFI interface absent; legacy boot or restricted environment')
+    except OSError:
+        boot = row('Firmware boot mode', 'unknown', 'Firmware interface unavailable')
+    counts = {}
+    try:
+        devices = list(Path('/sys/bus/pci/devices').iterdir())
+        for dev in devices:
+            code = int((dev / 'class').read_text().strip(), 16)
+            if code >> 16 != 3:
+                continue
+            try:
+                name = (dev / 'driver').readlink().name
+            except FileNotFoundError:
+                name = 'unbound'
+            if name not in DRIVERS | {'unbound'}:
+                name = 'other'
+            counts[name] = counts.get(name, 0) + 1
+        gpu = row('PCI display drivers', 'info' if counts else 'unknown', ', '.join(f'{k}: {v}' for k, v in sorted(counts.items())) if counts else 'No PCI display devices observed')
+    except (OSError, ValueError):
+        gpu = row('PCI display drivers', 'unknown', 'PCI inventory incomplete or unavailable')
+    return [kernel, boot, gpu]
+
+
+def power():
+    try:
+        loader = importlib.machinery.SourceFileLoader('health_power', str(LIB / 'iulinux-power-automation'))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[loader.name] = module
+        loader.exec_module(module)
+        result = module.provider_report(query=False)
+        if result['provider'] == 'conflict':
+            return row('Power provider', 'attention', 'Conflicting power services detected')
+        if result['provider'] == 'generic' and result['owner'] in {'power-profiles-daemon', 'tuned-ppd'}:
+            return row('Power provider', 'info', result['owner'])
+        if result['provider'] == 'asus' and result['owner'] == 'asusd':
+            return row('Power provider', 'info', 'asusd detected; native switching not verified')
+    except (OSError, ValueError, RuntimeError, ImportError, KeyError, TypeError):
+        pass
+    return row('Power provider', 'unknown', 'No confirmed power provider')
+
+
+# Known temperature-reporting drivers. Unknown hwmon devices are not probed:
+# some hwmon channels represent voltages, and reads can have power side effects.
+THERMAL_DRIVERS = {
+    'CPU': {'coretemp', 'k10temp', 'zenpower', 'cpu_thermal', 'x86_pkg_temp', 'peci_cputemp'},
+    'Platform': {'acpitz', 'pch_skylake', 'pch_cannonlake', 'pch_cometlake', 'pch_tigerlake',
+                 'asus_wmi_sensors', 'asus_ec_sensors', 'dell_smm', 'thinkpad',
+                 'nct6775', 'nct6776', 'nct6779', 'nct6791', 'nct6792', 'nct6793',
+                 'nct6795', 'nct6796', 'nct6797', 'nct6798', 'nct6799', 'it87'},
+    'GPU': {'amdgpu', 'radeon', 'nouveau', 'nvidia', 'i915', 'xe'},
+    'NVMe': {'nvme'},
+}
+THERMAL_LIMIT = 32  # per category; report truncation explicitly
+
+
+def sensor_text(path):
+    try:
+        with path.open('r', encoding='ascii') as stream:
+            value = stream.read(128)
+        return value.strip() if len(value) < 128 else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def sensor_number(path, lower, upper):
+    value = sensor_text(path)
+    if value is None or not re.fullmatch(r'-?[0-9]{1,9}', value):
+        return None
+    number = int(value)
+    return number if lower <= number <= upper else None
+
+
+def temperature(path):
+    # Plausibility filter for malformed input, NOT a thermal safety threshold.
+    return sensor_number(path, -273150, 300000)
+
+
+def degrees(value):
+    return f'{value / 1000:.1f} °C'
+
+
+def thermal_channel(directory, prefix, driver, ordinal):
+    label = f'{driver} #{ordinal} {prefix}'
+    fault = sensor_number(directory / (prefix + '_fault'), 0, 1)
+    current = temperature(directory / (prefix + '_input'))
+    alarms = [suffix for suffix in ('alarm', 'max_alarm', 'crit_alarm', 'emergency_alarm', 'min_alarm', 'lcrit_alarm')
+              if sensor_number(directory / (prefix + '_' + suffix), 0, 1) == 1]
+    if fault == 1 or current is None:
+        return 'attention' if fault == 1 or alarms else 'unknown', label + (': sensor fault' if fault == 1 else ': reading unavailable') + ('; hardware alarm reported' if alarms else '')
+    limits = {suffix: temperature(directory / (prefix + '_' + suffix)) for suffix in ('max', 'crit', 'emergency')}
+    reported = [f'{key} {degrees(value)}' for key, value in limits.items() if value is not None]
+    reached = [key for key, value in limits.items() if value is not None and current >= value]
+    detail = f'{label}: {degrees(current)}; ' + (', '.join(reported) if reported else 'upper limits unavailable')
+    if reached:
+        detail += '; at/above ' + ', '.join(reached)
+    if alarms:
+        detail += '; hardware alarm reported'
+    return ('attention' if reached or alarms else 'info'), detail
+
+
+def thermal(root=Path('/sys/class/hwmon'), active=False):
+    """Read bounded snapshots, with no GPU/NVMe temperature reads by default."""
+    results = {key: [] for key in THERMAL_DRIVERS}
+    truncated = set()
+    ordinals = {}
+    try:
+        devices = sorted(root.glob('hwmon[0-9]*'))
+    except OSError:
+        devices = []
+    for directory in devices:
+        driver = sensor_text(directory / 'name')
+        category = next((key for key, names in THERMAL_DRIVERS.items() if driver in names), None)
+        if category is None or (category in {'GPU', 'NVMe'} and not active):
+            continue
+        ordinals[driver] = ordinals.get(driver, 0) + 1
+        try:
+            inputs = sorted(directory.glob('temp*_input'), key=lambda p: p.name)
+        except OSError:
+            continue
+        for path in inputs:
+            if not re.fullmatch(r'temp[0-9]{1,4}_input', path.name):
+                continue
+            if len(results[category]) >= THERMAL_LIMIT:
+                truncated.add(category)
+                break
+            results[category].append(thermal_channel(directory, path.name[:-6], driver, ordinals[driver]))
+    checks = []
+    for category, channels in results.items():
+        if category in {'GPU', 'NVMe'} and not active:
+            state, detail = 'unknown', 'Not queried automatically; explicit thermal scan may wake idle hardware.'
+        elif not channels:
+            state, detail = 'unknown', 'No supported hwmon temperature channels available.'
+        else:
+            states = {state for state, _ in channels}
+            state = 'attention' if 'attention' in states else 'unknown' if 'unknown' in states else 'info'
+            detail = '\n'.join(text for _, text in channels)
+            if category in truncated:
+                detail += '\nAdditional channels omitted (snapshot limit).'
+        checks.append(row(category + ' temperatures', state, detail))
+    return checks
+
+
+# Report capabilities, not successful inference or available model capacity.
+AI_FLAGS = {'sse4_2', 'avx', 'avx2', 'avx512f', 'avx512_vnni', 'avx_vnni',
+            'amx_tile', 'amx_int8', 'amx_bf16', 'asimd', 'asimddp', 'sve', 'sve2', 'i8mm', 'bf16'}
+AI_GPU_DRIVERS = {'i915', 'xe', 'amdgpu', 'radeon', 'nvidia', 'nouveau'}
+AI_NPU_DRIVERS = {'ivpu', 'intel_vpu', 'amdxdna', 'qaic', 'habanalabs'}
+
+
+def bounded_text(path, limit=1048576):
+    try:
+        with path.open('r', encoding='ascii') as stream:
+            value = stream.read(limit + 1)
+        return value if len(value) <= limit else None
+    except (OSError, UnicodeError):
+        return None
+
+
+def cpu_capabilities(proc):
+    text = bounded_text(proc / 'cpuinfo')
+    flags = [set(m.split()) for m in re.findall(r'^(?:flags|Features)\s*:\s*([^\n]+)', text or '', re.M)]
+    arch = platform.machine()
+    arch = arch if arch in {'x86_64', 'aarch64', 'armv7l', 'riscv64', 'i686'} else 'other'
+    if not flags:
+        return row('AI CPU capabilities', 'unknown', arch + '; instruction flags unavailable')
+    common = sorted(set.intersection(*flags) & AI_FLAGS)
+    return row('AI CPU capabilities', 'info', arch + '; common reported flags: ' + (', '.join(common) or 'none of tracked flags') + '; runtime not tested')
+
+
+def memory_capabilities(proc):
+    text = bounded_text(proc / 'meminfo', 65536) or ''
+    values = {}
+    for key, value in re.findall(r'^(MemTotal|MemAvailable):\s+([0-9]{1,15}) kB$', text, re.M):
+        if key in values:
+            return row('AI system memory', 'unknown', 'Ambiguous memory report')
+        values[key] = int(value)
+    total, available = values.get('MemTotal', 0), values.get('MemAvailable')
+    if total <= 0 or available is None or not 0 <= available <= total:
+        return row('AI system memory', 'unknown', 'Memory report incomplete or invalid')
+    return row('AI system memory', 'info', f'{total / 2**20:.2f} GiB total; {available / 2**20:.2f} GiB estimated available; not an allocation guarantee')
+
+
+def driver_name(device):
+    try:
+        return (device / 'driver').readlink().name
+    except OSError:
+        return None
+
+
+def device_nodes(root, pattern, devroot):
+    # Count only nodes actually present; never open a device or test access.
+    try:
+        return sum(1 for p in root.glob(pattern) if re.fullmatch(pattern.replace('*', '[0-9]+'), p.name)
+                   and (devroot / p.name).is_char_device())
+    except OSError:
+        return 0
+
+
+def ai_inventory(proc=Path('/proc'), sysroot=Path('/sys'), devroot=Path('/dev'), active=False):
+    checks = [cpu_capabilities(proc), memory_capabilities(proc)]
+    counts, amd_devices = {}, []
+    incomplete = False
+    try:
+        devices = sorted((sysroot / 'bus/pci/devices').iterdir())
+        for device in devices:
+            code = sensor_text(device / 'class')
+            if code is None or not re.fullmatch(r'0x[0-9a-fA-F]{6}', code):
+                incomplete = True
+                continue
+            if int(code, 16) >> 16 != 3:
+                continue
+            driver = driver_name(device)
+            name = driver if driver in AI_GPU_DRIVERS else 'other/unbound'
+            counts[name] = counts.get(name, 0) + 1
+            if driver == 'amdgpu':
+                amd_devices.append(device)
+    except OSError:
+        incomplete = True
+    render = device_nodes(sysroot / 'class/drm', 'renderD*', devroot / 'dri')
+    kfd = (devroot / 'kfd').is_char_device()
+    details = ', '.join(f'{key}: {value}' for key, value in sorted(counts.items())) or 'No PCI display driver observed'
+    checks.append(row('AI GPU interfaces', 'unknown' if incomplete or not counts else 'info', details + f'; DRM render nodes: {render}; KFD node present: {"yes" if kfd else "no"}; runtime not tested' + ('; PCI inventory incomplete' if incomplete else '')))
+    npu = {}
+    try:
+        for path in sorted((sysroot / 'class/accel').iterdir()):
+            if not re.fullmatch(r'accel[0-9]+', path.name):
+                continue
+            name = driver_name(path / 'device')
+            name = name if name in AI_NPU_DRIVERS else 'other/unidentified'
+            npu[name] = npu.get(name, 0) + 1
+    except OSError:
+        pass
+    nodes = device_nodes(sysroot / 'class/accel', 'accel*', devroot / 'accel')
+    detail = ', '.join(f'{key}: {value}' for key, value in sorted(npu.items())) or 'No Linux accelerator-class device observed; absence does not exclude NPU hardware'
+    checks.append(row('AI accelerator interfaces', 'info' if npu else 'unknown', detail + f'; device nodes: {nodes}; runtime not tested'))
+    memory = []
+    if active:
+        for device in amd_devices[:16]:
+            value = sensor_text(device / 'mem_info_vram_total')
+            if value and re.fullmatch(r'[0-9]{1,16}', value) and int(value) > 0:
+                memory.append(f'AMDGPU reported VRAM: {int(value) / 2**30:.2f} GiB')
+            else:
+                memory.append('AMDGPU VRAM unavailable')
+        if len(amd_devices) > 16:
+            memory.append('Additional AMD devices omitted')
+        if counts.get('nvidia'):
+            rc, output = run('/usr/bin/nvidia-smi', '--query-gpu=memory.total', '--format=csv,noheader,nounits')
+            lines = output.splitlines()
+            if rc == 0 and 0 < len(lines) <= 16 and all(re.fullmatch(r'[0-9]{1,9}', x.strip()) and int(x) > 0 for x in lines):
+                memory.extend(f'NVIDIA reported framebuffer: {int(x) / 1024:.2f} GiB' for x in lines)
+            else:
+                memory.append('NVIDIA memory query unavailable or incomplete')
+    else:
+        memory.append('Not queried automatically; explicit GPU memory scan may wake devices')
+    checks.append(row('AI GPU memory', 'info' if active and any('GiB' in s for s in memory) else 'unknown',
+                      ('; '.join(memory) or 'No supported GPU memory interface observed') + '; totals are not pooled or guaranteed usable; integrated GPUs may share RAM'))
+    return checks
+
+
+def snapshot(active_thermal=False, active_ai=False):
+    return {'schema_version': 1, 'collected_at': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
+            'checks': services() + packages() + [storage()] + hardware() + [power()] + thermal(active=active_thermal) + ai_inventory(active=active_ai)}
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Read-only system health snapshot')
+    parser.add_argument('--active-thermal', action='store_true', help='Include GPU and NVMe temperature reads (may wake devices)')
+    parser.add_argument('--active-ai', action='store_true', help='Include GPU memory queries (may wake devices)')
+    args = parser.parse_args()
+    print(json.dumps(snapshot(active_thermal=args.active_thermal, active_ai=args.active_ai), ensure_ascii=True))

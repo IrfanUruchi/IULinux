@@ -1,0 +1,250 @@
+#!/usr/bin/python3 -I
+"""Advisory update observations and administrator-confirmed boot evidence."""
+import argparse
+import contextlib
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+STATE = Path('/var/lib/iulinux/boot-recovery')
+INSPECTOR = '/usr/lib/iulinux/iulinux-boot-integrity'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'}
+RELEASE = re.compile(r'[0-9][A-Za-z0-9.+~_-]{0,127}\Z')
+BOOT_ID = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\Z')
+MAX_STATE = 512 * 1024
+
+
+def supported_session():
+    if os.environ.get('IULINUX_OFFLINE_BUILD') or not Path('/run/systemd/system').is_dir():
+        return False
+    try:
+        if not os.path.samefile('/', '/proc/1/root'):
+            return False
+        cmdline = Path('/proc/cmdline').read_text().split()
+        if any(x in cmdline for x in ('boot=casper', 'boot=live') ) or Path('/run/live/medium').exists():
+            return False
+        for kind in ('--container', '--chroot'):
+            result = subprocess.run(['/usr/bin/systemd-detect-virt', kind, '--quiet'],
+                                    env=ENV, timeout=5, check=False)
+            if result.returncode != 1:
+                return False
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def safe_directory(path, uid, private=False):
+    s = path.lstat()
+    if not stat.S_ISDIR(s.st_mode) or s.st_uid != uid or s.st_mode & (0o077 if private else 0o022):
+        raise ValueError('unsafe state directory')
+
+
+def checked_file(fd, uid):
+    s = os.fstat(fd)
+    if not stat.S_ISREG(s.st_mode) or s.st_uid != uid or s.st_nlink != 1 or s.st_mode & 0o077:
+        raise ValueError('unsafe state file')
+    return s
+
+
+class Store:
+    def __init__(self, directory, uid, anchor=Path("/var/lib")):
+        self.directory, self.uid, self.anchor = Path(directory), uid, Path(anchor)
+
+    @contextlib.contextmanager
+    def locked(self):
+        # Existing ancestors must not be writable by another user or symlinks.
+        if self.anchor not in self.directory.parents:
+            raise ValueError('state directory outside trusted anchor')
+        safe_directory(self.anchor, self.uid if self.anchor != Path('/var/lib') else 0)
+        for p in reversed(self.directory.parents):
+            if self.anchor not in p.parents:
+                continue
+            p.mkdir(mode=0o755, exist_ok=True)
+            safe_directory(p, self.uid)
+        self.directory.mkdir(mode=0o700, exist_ok=True)
+        safe_directory(self.directory, self.uid, private=True)
+        fd = os.open(self.directory/'lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            checked_file(fd, self.uid)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield self
+        finally:
+            os.close(fd)
+
+    def load(self):
+        try:
+            fd = os.open(self.directory/'state.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            return {'schema': 1, 'observation': None, 'boot_records': []}
+        with os.fdopen(fd, 'rb') as stream:
+            s = checked_file(stream.fileno(), self.uid)
+            if s.st_size > MAX_STATE:
+                raise ValueError('oversized state')
+            data = stream.read(MAX_STATE + 1)
+        if len(data) > MAX_STATE:
+            raise ValueError('oversized state')
+        state = json.loads(data)
+        if (not isinstance(state, dict) or state.get('schema') != 1 or
+                not isinstance(state.get('boot_records'), list) or len(state['boot_records']) > 16 or
+                any(not isinstance(x, dict) or not isinstance(x.get('boot_id'), str) or
+                    not BOOT_ID.fullmatch(x['boot_id']) for x in state['boot_records']) or
+                (state.get('observation') is not None and not isinstance(state['observation'], dict))):
+            raise ValueError('invalid state schema')
+        return state
+
+    def save(self, state):
+        data = (json.dumps(state, indent=2, allow_nan=False) + '\n').encode()
+        if len(data) > MAX_STATE:
+            raise ValueError('oversized state')
+        fd, name = tempfile.mkstemp(prefix='.state-', dir=self.directory)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(name, self.directory/'state.json')
+            dfd = os.open(self.directory, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            if os.path.exists(name):
+                os.unlink(name)
+
+
+def inspect_boot():
+    # Bounded process group, including any lsinitramfs child. Never use shell.
+    try:
+        with tempfile.TemporaryFile() as output:
+            child = subprocess.Popen([INSPECTOR, '--json'], stdout=output,
+                                     stderr=subprocess.DEVNULL, env=ENV, start_new_session=True)
+            try:
+                code = child.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                child.wait()
+                return None
+            output.seek(0)
+            data = output.read(MAX_STATE // 2 + 1)
+            if len(data) > MAX_STATE // 2 or code not in (0, 1, 2):
+                return None
+        report = json.loads(data)
+        if (not isinstance(report, dict) or report.get('schema') != 1 or
+                report.get('bootability_verified') is not False or
+                report.get('result') != {0: 'artifacts-observed', 1: 'attention', 2: 'incomplete'}[code] or
+                not isinstance(report.get('checks'), list) or not isinstance(report.get('kernels'), list) or
+                any(not isinstance(x, dict) for x in report['checks'] + report['kernels'])):
+            return None
+        return report
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def mark_pending(state, now):
+    state['observation'] = {'phase': 'pending', 'time': now, 'transaction_success_verified': False}
+
+
+def observe(state, report, now, context):
+    state['observation'] = {'phase': 'observed' if report is not None else 'unavailable',
+                            'time': now, 'context': context, 'report': report,
+                            'transaction_success_verified': False}
+
+
+def digest(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 1024**3:
+            raise ValueError('invalid boot artifact')
+        h = hashlib.sha256()
+        for block in iter(lambda: stream.read(1024 * 1024), b''):
+            h.update(block)
+        after = os.fstat(stream.fileno())
+        current = path.lstat()
+        identity = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+        if identity(before) != identity(after) or identity(after) != identity(current):
+            raise ValueError('boot artifact changed while hashing')
+        return h.hexdigest()
+
+
+def record_boot(state, report, root, release, boot_id, now):
+    if not RELEASE.fullmatch(release) or not BOOT_ID.fullmatch(boot_id):
+        raise ValueError('invalid boot identity')
+    if any(r['boot_id'] == boot_id for r in state['boot_records']):
+        raise ValueError('this boot has already been recorded; reboot to record new evidence')
+    if report is None or not any(k.get('release') == release and k.get('running') is True and
+                                k.get('artifacts_observed') is True for k in report['kernels']):
+        raise ValueError('current kernel artifact inspection incomplete')
+    if any(c.get('status') != 'observed' and c.get('check') != 'fallback-candidates'
+           for c in report['checks']):
+        raise ValueError('unresolved boot integrity checks')
+    root = Path(root)
+    files = {'kernel': root/'boot'/('vmlinuz-'+release),
+             'initramfs': root/'boot'/('initrd.img-'+release),
+             'module_index': root/'lib/modules'/release/'modules.dep'}
+    hashes = {key: digest(path) for key, path in files.items()}
+    record = {'boot_id': boot_id, 'release': release, 'time': now,
+              'administrator_confirmed_running_boot': True,
+              'artifact_sha256_at_confirmation': hashes, 'bootability_verified': False}
+    state['boot_records'] = (state['boot_records'] + [record])[-16:]
+    return record
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('pre-update', 'post-update', 'check', 'status', 'record-boot'))
+    parser.add_argument('--confirm', action='store_true', help='administrator confirms current boot was tested')
+    args = parser.parse_args()
+    if os.geteuid() != 0:
+        print('Boot recovery requires root.', file=sys.stderr)
+        return 2
+    if not supported_session():
+        print('Boot recovery skipped: installed local system not established.', file=sys.stderr)
+        return 2
+    try:
+        with Store(STATE, 0).locked() as store:
+            state = store.load()
+            now = int(time.time())
+            if args.action == 'pre-update':
+                mark_pending(state, now)
+            elif args.action in ('check', 'post-update'):
+                report = inspect_boot()
+                observe(state, report, now, args.action)
+            elif args.action == 'record-boot':
+                if not args.confirm:
+                    raise ValueError('explicit --confirm required after testing the current boot')
+                record_boot(state, inspect_boot(), Path('/'), platform.release(),
+                            Path('/proc/sys/kernel/random/boot_id').read_text().strip(), now)
+            if args.action != 'status':
+                store.save(state)
+            if args.action in ('check', 'post-update'):
+                result = report['result'] if report else 'unavailable'
+                print('IULinux boot artifact observation:', result, '(not proof of bootability)', file=sys.stderr)
+                if result != 'artifacts-observed':
+                    print('Review boot integrity before rebooting.', file=sys.stderr)
+                if args.action == 'check':
+                    return {'artifacts-observed': 0, 'attention': 1}.get(result, 2)
+            if args.action in ('status', 'record-boot'):
+                print(json.dumps(state, indent=2))
+        return 0
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        print('IULinux boot recovery:', str(exc), file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

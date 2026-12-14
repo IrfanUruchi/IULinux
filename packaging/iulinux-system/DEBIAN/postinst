@@ -1,0 +1,32 @@
+#!/bin/sh
+set -e
+
+# dpkg supplies the last successfully configured version as $2. Migrations
+# must be safe to repeat after interrupted configuration. Never infer consent
+# to modify administrator or per-user settings from an old package version.
+review_legacy_permissions()
+{
+    for dir in /usr/local /usr/local/share; do
+        [ -d "$dir" ] || continue
+        [ ! -L "$dir" ] || continue
+        mode=$(stat -c '%a' "$dir") || continue
+        owner=$(stat -c '%u:%g' "$dir") || continue
+        if [ "$mode" = 700 ] && [ "$owner" = 0:0 ]; then
+            echo "[IULinux] Review restricted permissions: $dir (0700); preserved." >&2
+        fi
+    done
+}
+
+case "${1:-}" in
+    configure)
+        old_version="${2:-}"
+        # First install or transition from the old automatic repair policy.
+        # This advisory performs no filesystem changes and is idempotent.
+        if [ -z "$old_version" ] ||
+           dpkg --compare-versions "$old_version" lt '0.1~alpha1-43'; then
+            review_legacy_permissions
+        fi
+        ;;
+esac
+
+exit 0

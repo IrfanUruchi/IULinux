@@ -101,42 +101,25 @@ command -v iulinux-settings >/dev/null \
     || fail "IULinux Settings desktop entry missing"
 
 
-for pkg in konsole konsole-kpart plasma-systemmonitor gnome-system-monitor; do
-    status="$(dpkg-query -W -f='${db:Status-Abbrev}' "${pkg}" 2>/dev/null || true)"
-
-    [[ "${status}" != "ii " ]] \
-        && pass "${pkg} absent" \
-        || fail "${pkg} unexpectedly installed"
-done
-
+# User-selected applications and terminal alternatives are not failures.
 terminal="$(
     update-alternatives --query x-terminal-emulator 2>/dev/null |
     awk '/^Value:/ {print $2; exit}'
 )"
+if [[ -n "${terminal}" && -x "${terminal}" ]]; then
+    pass "Terminal alternative available: ${terminal}"
+else
+    fail "No executable terminal alternative"
+fi
 
-[[ "${terminal}" == "/usr/bin/gnome-terminal.wrapper" ]] \
-    && pass "GNOME Terminal is the default terminal" \
-    || fail "GNOME Terminal is not the default terminal"
-
-command -v docker >/dev/null \
-    && pass "Docker CLI available" \
-    || fail "Docker CLI missing"
-
-docker compose version >/dev/null 2>&1 \
-    && pass "Docker Compose available" \
-    || fail "Docker Compose missing"
-
-docker buildx version >/dev/null 2>&1 \
-    && pass "Docker Buildx available" \
-    || fail "Docker Buildx missing"
-
-systemctl is-enabled --quiet docker \
-    && pass "Docker service enabled" \
-    || fail "Docker service not enabled"
-
-systemctl is-active --quiet docker \
-    && pass "Docker service active" \
-    || fail "Docker service not active"
+# Container software is opt-in. Neither its presence nor absence is a
+# general installed-system failure. The separate default-image gate checks
+# that fresh installations do not ship container infrastructure.
+if command -v docker >/dev/null; then
+    echo "[INFO] Optional Docker CLI installed"
+else
+    echo "[INFO] Optional Docker CLI not installed"
+fi
 
 if [[ -d /sys/firmware/efi ]]; then
     pass "Boot mode: UEFI"

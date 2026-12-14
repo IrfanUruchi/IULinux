@@ -572,7 +572,7 @@ Components.SettingsPage {
 
         contentItem: Controls.Label {
             text:
-                "IULinux will remove only software and configuration owned by this profile. Items still required by another installed profile are preserved."
+                "IULinux will remove eligible applications explicitly installed by this profile and unchanged profile files. Shared applications, dependencies and residual package configuration are retained. Review the package list before continuing."
 
             wrapMode:
                 Text.WordWrap

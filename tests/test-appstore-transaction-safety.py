@@ -9,11 +9,11 @@ from pathlib import Path
 import sys
 
 project = Path(__file__).resolve().parents[1]
-source = project / 'overlay/usr/lib/iulinux/appstore/packagekit_apply.py'
+source = project / 'packaging/iulinux-desktop/rootfs/usr/lib/iulinux/appstore/packagekit_apply.py'
 if not source.is_file():
     # During staging, the file lives under build/appstore-09k0.XXXX.
     project = Path(__file__).resolve().parents[2]
-    source = project / 'overlay/usr/lib/iulinux/appstore/packagekit_apply.py'
+    source = project / 'packaging/iulinux-desktop/rootfs/usr/lib/iulinux/appstore/packagekit_apply.py'
 text = source.read_text(encoding='utf-8')
 tree = ast.parse(text)
 needed = {'refuse', 'signature', '_canonical_apt_identity', 'validate_plan'}
@@ -76,13 +76,14 @@ refused('remove', 'kcalc', remove,
              [remove_id, 'dolphin;25.12.3;amd64;auto:ubuntu-resolute-universe'], 13))
 
 # These are direct source contract checks, not executable package writes.
-assert 'if not live_guest():' in text
+assert 'if not transactions_available():' in text
 assert 'run_transaction(action, identity)' in text
 assert text.index('validate_plan(action, package, previous, fresh)') < text.index('run_transaction(action, identity)')
 assert "else GLib.Variant('(tasbb)', (0, [package_id], False, False))" in text
 assert "'interactive=true'" in text
+assert "GLib.Variant('(tas)', (ONLY_TRUSTED, [package_id]))" in text
 assert "'/usr/bin/apt'" not in text
 print('[PASS] Package identity, versions, architecture and repositories validated')
 print('[PASS] Changed/duplicate dependency plans and extra removals rejected')
-print('[PASS] Live-only gate, PackageKit/Polkit and no-autoremove contract retained')
+print('[PASS] Installed/live-session gate, PackageKit/Polkit and no-autoremove contract retained')
 print('[PASS] No PackageKit transaction or system mutation performed')

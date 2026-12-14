@@ -1,0 +1,62 @@
+#!/bin/sh
+set -eu
+
+best=""
+best_score=0
+cards=""
+
+for sys in /sys/class/drm/card[0-9]*; do
+    [ -f "$sys/dev" ] || continue
+
+    name=${sys##*/}
+    case "$name" in
+        card[0-9]|card[0-9][0-9]) ;;
+        *) continue ;;
+    esac
+
+    [ "$(basename "$(readlink -f "$sys/device/subsystem" 2>/dev/null)")" = pci ] || continue
+
+    dev="/dev/dri/$name"
+    [ -c "$dev" ] || continue
+    cards="$cards $dev"
+
+    connected=0
+    internal=0
+
+    for status in /sys/class/drm/"$name"-*/status; do
+        [ -f "$status" ] || continue
+        [ "$(cat "$status")" = connected ] || continue
+
+        connected=$((connected + 1))
+
+        case "$status" in
+            *-eDP-*|*-LVDS-*|*-DSI-*)
+                internal=1 ;;
+        esac
+    done
+
+    score=$((connected * 10 + internal))
+
+    if [ "$score" -gt "$best_score" ]; then
+        best_score=$score
+        best=$dev
+    fi
+done
+
+order=""
+
+if [ -n "$best" ]; then
+    order=$best
+    for dev in $cards; do
+        [ "$dev" = "$best" ] || order="$order:$dev"
+    done
+fi
+
+if [ "${1:-}" = "--run" ]; then
+    shift
+    [ -z "$order" ] || export KWIN_DRM_DEVICES="$order"
+    exec "$@"
+fi
+
+[ -z "$order" ] || printf 'KWIN_DRM_DEVICES=%s\n' "$order"
+exit 0

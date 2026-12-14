@@ -1,0 +1,3 @@
+// Advisory observations only. A reporting error must not fail an APT operation.
+DPkg::Pre-Invoke { "/usr/lib/iulinux/iulinux-boot-recovery pre-update || echo 'IULinux boot recovery: pre-update observation unavailable' >&2"; };
+DPkg::Post-Invoke { "/usr/lib/iulinux/iulinux-boot-recovery post-update || echo 'IULinux boot recovery: post-update observation unavailable' >&2"; };
